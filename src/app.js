@@ -146,19 +146,50 @@ app.use("/api/client-events", require("./routes/clientEvents.routes"));
 // 免登录（开机就要决定摆哪几档，在登录之前）、no-store；App 先看 /api/ark/health 的 videoZone 能力位再来问
 app.use("/api/video", require("./routes/videoZone.routes"));
 
-// ── 游客写操作闸（2026-11-29 游客账号）────────────────────────────────────
-// 游客能看、能玩（大厅/对局）、能聊天、能补资料；**不能**发布 / 评论 / 关注 / 私信 / 购买等写操作。
-// 名单集中在这一处（判定实现只有 middleware/guest.js 一份）：注释里写清「为什么」，
-// 新加一条写路由时先看它落在哪个前缀 —— 落在下面这些前缀里自动被拦，不在名单里的要重新回答
-// 「游客能不能打它」（答错不会报错，只会悄悄多开口子）。
-// 刻意**不**在名单里：
-//   /api/game                 对局 / 大厅全通（游客要能玩）
-//   /api/ark /api/minimax /api/runway   AI 生成能用（受限的是「发布」，不是「玩」；免费额度另有门禁）
-//   /api/companion /api/chat /api/support /api/asr /api/tts /api/tutor  聊天 / 客服 / 老师
-//   /api/notifications        通知读取与已读
-//   /api/me                   改资料 / 头像 / 注销 / 协议留痕
-//   /api/branch/reports、/api/takedown   举报与维权（安全出口，游客也要能用）
-const { guestWriteGate } = require("./middleware/guest");
+// ── 游客闸（2026-11-29 游客账号；主人口径：**游客只能点击手机入口去浏览视频**）──────────
+// 三道闸，判定实现只有 middleware/guest.js 一份；名单集中在这里，一眼能审：
+//   ① 游戏全拦：/api/game 全部（大厅 / 公开房列表 / 房间 / 观战 / 对局 / 券）—— 连读也拦，
+//      403 GUEST_FORBIDDEN（details.feature="game"）。「不可游玩」不能只拦写：能看大厅就等于能点进去。
+//   ② AI 生成拦：生成类全是写请求，只拦非 GET/HEAD/OPTIONS；health / voices / 任务查询这些读放行
+//      （App 开机要探 /api/ark/health，拦了会把整个 App 的档位探测打掉）。
+//      数字人 / 客服聊天、老师里的生成类（建课 / 出题 / 上课 / 整理）与「整理记忆」同样拦。
+//   ③ 写操作拦：发布 / 评论 / 点赞 / 关注 / 私信 / 购买 / 上传 / 充值等，见下面的前缀名单。
+// 放行（游客就是来刷视频的）：视频流 / 作品详情 / 分区 / 评论读 / 搜索 / 用户主页 / 通知 /
+// 自己的资料（改昵称头像、注销、签协议）/ 举报与维权（安全出口）/ 公开计数写（play、view）/
+// 支付渠道回调。客服工单与反馈也放行（安全出口，不烧模型）。
+// ★ 券与 AI 额度不靠闸保证：/api/game 全拦所以券的懒发跑不到；钱包那边游客返回全 0 且**不建钱包**
+//   （见 tokenWallet.ensureWallet 与 gameTicket.ensureTickets 的游客分支）。升级成正式账号那一拍
+//   才发注册点数 / 首月券 / 新人 AI 额度。
+// 新加一条路由时先看它落在哪个前缀 —— 落在下面这些前缀里自动被拦，不在名单里的要重新回答
+// 「游客能不能碰它」（答错不会报错，只会悄悄多开口子）。
+const {
+  guestPlayGate,
+  guestWriteGate,
+  GUEST_AI_FORBIDDEN_MESSAGE,
+} = require("./middleware/guest");
+
+// ① 游客不能游玩：/api/game 全部（读也拦；只有 CORS 预检 OPTIONS 放行）
+app.use("/api/game", guestPlayGate());
+
+// ② 游客不能使用 AI 生成（生成全是写请求；同前缀下的读端点照旧放行）
+const GUEST_AI_WRITE_PREFIXES = [
+  "/api/ark", // 出图 / 出视频 / 对话（GET health / 任务与账单查询放行）
+  "/api/minimax", // 真人档 / H3 出片（GET health / 任务查询放行）
+  "/api/runway", // 真人档（GET health / 任务查询放行）
+  "/api/tts", // 语音合成（GET /voices 是货架，放行）
+  "/api/asr", // 语音识别（同样按 token 计费）
+  "/api/chat", // 数字人 / 客服会话的写（「整理记忆」会调模型；翻历史这些读放行）
+];
+for (const prefix of GUEST_AI_WRITE_PREFIXES) {
+  app.use(prefix, guestWriteGate({ message: GUEST_AI_FORBIDDEN_MESSAGE, feature: "ai" }));
+}
+// 聊天生成发生在 POST /chat（同前缀下的 GET config、工单读取照旧放行）
+app.use("/api/companion/chat", guestWriteGate({ message: GUEST_AI_FORBIDDEN_MESSAGE, feature: "ai" }));
+app.use("/api/support/chat", guestWriteGate({ message: GUEST_AI_FORBIDDEN_MESSAGE, feature: "ai" }));
+// 灵感区「帮我想几句」也是模型生成（ideas / scenarios / personas 的生成端点已被下面 ③ 的写闸整段拦住）
+app.use("/api/arena/suggest", guestWriteGate({ message: GUEST_AI_FORBIDDEN_MESSAGE, feature: "ai" }));
+
+// ③ 游客不能写（发布 / 评论 / 点赞 / 关注 / 私信 / 购买 / 上传 / 充值…）
 const GUEST_WRITE_BLOCKED_PREFIXES = [
   "/api/ideas", // 发点子 / 评论 / 点赞 / 收藏 / 反馈
   "/api/users", // 关注 / 评价 / 注销
@@ -256,7 +287,12 @@ app.use("/api/speaking-style", speakingStyleRoutes);
 app.use("/api/personas", personaRoutes);
 // 老师人格（tutor，tutor 仓 docs/04 §5 S1）：TUTOR_ENABLED=true 才 require —— 一个坏 import 就不会让 deploy.sh 的整树装载自检拦住启梦发布；
 // 关开关不回滚代码。挂在 /api/personas 之后：它自己的路径全在 /api/tutor 下，与人格市场不重叠（M2 发布时 Persona{kind:tutor} 再进 personas）。
-if (process.env.TUTOR_ENABLED === "true") app.use("/api/tutor", require("./routes/tutor.routes"));
+// ★ 游客闸：老师里的生成类（建课 / 出题 / 试教 / 上课 / 整理 / 直传票）全是写请求，对这棵树整段拦；
+//   市场与课程读取（GET）照旧 —— 游客只能看。referral 是引流埋点（不烧模型、optionalAuth），留给游客。
+if (process.env.TUTOR_ENABLED === "true") {
+  app.use("/api/tutor", guestWriteGate({ allow: [/^\/referral$/], message: GUEST_AI_FORBIDDEN_MESSAGE, feature: "ai" }));
+  app.use("/api/tutor", require("./routes/tutor.routes"));
+}
 app.use("/api/memes", memeRoutes);
 app.use("/api/branch", require("./routes/branchVideo.routes"));
 // 已发布作品的「公开配方」（制作过程：别人能看、能按它复制一条流水线）。同一个 /api/branch base，

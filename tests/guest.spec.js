@@ -197,20 +197,81 @@ describe("POST /api/auth/guest", () => {
   });
 });
 
-describe("游客能力位（写操作闸）", () => {
+describe("游客能力位（只能浏览视频）", () => {
   let guestToken;
+  let guestId;
   beforeEach(async () => {
     const res = await loginGuest();
     guestToken = res.body.token;
+    guestId = res.body.user._id;
   });
 
-  test("能玩：大厅 / 对局的端点游客照常进", async () => {
-    // GET /api/game/tickets 是 requireAuth 的大厅端点（余额 / 上限 / 下次重置）
-    const res = await request(app).get("/api/game/tickets").set(authHeader(guestToken)).expect(200);
-    expect(res.body.ok).toBe(true);
+  test("不能玩：/api/game 全部（大厅 / 房间列表 / 排队 / 对局 / 券）连读都 403，feature=game", async () => {
+    const cases = [
+      ["券余额", request(app).get("/api/game/tickets").set(authHeader(guestToken))],
+      ["公开房列表", request(app).get("/api/game/rooms").set(authHeader(guestToken))],
+      ["排队状态", request(app).get("/api/game/queue").set(authHeader(guestToken))],
+      ["建房", request(app).post("/api/game/rooms").set(authHeader(guestToken)).send({ mode: 4 })],
+      ["进房", request(app).post("/api/game/rooms/join").set(authHeader(guestToken)).send({ code: "ABC123" })],
+    ];
+    for (const [label, pending] of cases) {
+      const res = await pending;
+      expect({ label, status: res.status, code: res.body.code }).toEqual({ label, status: 403, code: "GUEST_FORBIDDEN" });
+      expect(res.body.details?.feature).toBe("game");
+      expect(res.body.details?.bind).toBe("/api/auth/guest/upgrade/start");
+    }
   });
 
-  test("不能发布作品 / 评论 / 关注 / 私信 / 购买：统一 403 GUEST_FORBIDDEN", async () => {
+  test("不能 AI 生成：ark / tts / asr / 数字人 / 客服 / 老师类都 403，feature=ai", async () => {
+    const fakeId = new mongoose.Types.ObjectId().toString();
+    const cases = [
+      ["方舟生成", request(app).post("/api/ark/chat/completions").set(authHeader(guestToken)).send({})],
+      ["语音合成", request(app).post("/api/tts").set(authHeader(guestToken)).send({ text: "hi" })],
+      ["语音识别", request(app).post("/api/asr").set(authHeader(guestToken)).send({})],
+      ["数字人聊天", request(app).post("/api/companion/chat").set(authHeader(guestToken)).send({ message: "hi" })],
+      ["客服 AI 聊天", request(app).post("/api/support/chat").set(authHeader(guestToken)).send({ message: "hi" })],
+      ["会话整理", request(app).post(`/api/chat/threads/${fakeId}/compact`).set(authHeader(guestToken)).send({})],
+      ["灵感建议", request(app).post("/api/arena/suggest").set(authHeader(guestToken)).send({})],
+    ];
+    for (const [label, pending] of cases) {
+      const res = await pending;
+      expect({ label, status: res.status, code: res.body.code }).toEqual({ label, status: 403, code: "GUEST_FORBIDDEN" });
+      expect(res.body.details?.feature).toBe("ai");
+      expect(res.body.message).toMatch(/AI 生成/);
+    }
+  });
+
+  test("能浏览：视频流 / 详情 / 评论读 / 搜索 / 能力位 / health / 语音货架都放行", async () => {
+    const fakeId = new mongoose.Types.ObjectId().toString();
+    const feed = await request(app).get("/api/branch/videos").set(authHeader(guestToken)).expect(200);
+    expect(feed.body.ok).toBe(true);
+
+    // 视频不存在 → 404 是 controller 的事；闸不该把它变成 403
+    const detail = await request(app).get(`/api/branch/videos/${fakeId}`).set(authHeader(guestToken));
+    expect(detail.status).not.toBe(403);
+    const comments = await request(app).get(`/api/branch/videos/${fakeId}/comments`).set(authHeader(guestToken));
+    expect(comments.status).not.toBe(403);
+
+    await request(app).get("/api/search/suggest?q=abc").set(authHeader(guestToken)).expect(200);
+    // /api/ark/health 是 App 开机探能力位的读端点，游客也要能问（拦了整个 App 的档位探测会掉）
+    const health = await request(app).get("/api/ark/health").expect(200);
+    expect(health.body.ok).toBe(true);
+    await request(app).get("/api/tts/voices").expect(200);
+
+    // 新能力位：App 读它，不硬编码
+    const caps = await request(app).get("/api/auth/capabilities").expect(200);
+    expect(caps.body.guestEnabled).toBe(true);
+    expect(caps.body.guests).toEqual({
+      browse: true,
+      play: false,
+      write: false,
+      aiGenerate: false,
+      aiCredits: 0,
+      tickets: 0,
+    });
+  });
+
+  test("不能发布作品 / 评论 / 关注 / 私信 / 购买 / 上传：统一 403 GUEST_FORBIDDEN", async () => {
     const fakeId = new mongoose.Types.ObjectId().toString();
     const cases = [
       ["发布作品", request(app).post("/api/branch/videos").set(authHeader(guestToken)).send({})],
@@ -225,6 +286,7 @@ describe("游客能力位（写操作闸）", () => {
       const res = await pending;
       expect({ label, status: res.status, code: res.body.code }).toEqual({ label, status: 403, code: "GUEST_FORBIDDEN" });
       expect(res.body.details?.bind).toBe("/api/auth/guest/upgrade/start");
+      expect(res.body.details?.feature).toBe("write");
     }
   });
 
@@ -238,6 +300,29 @@ describe("游客能力位（写操作闸）", () => {
       .set(authHeader(guestToken))
       .send({ targetType: "video", targetId: fakeId, reason: "other" });
     expect(report.status).not.toBe(403);
+  });
+
+  test("游客身份期间 AI 额度 = 0：钱包回全 0，且不建钱包、不写账本", async () => {
+    // 升级前读一次钱包：回 200 + 全 0（404 会被 App 当成「这台服务器没有钱包」）
+    const res = await request(app).get("/api/me/wallet").set(authHeader(guestToken)).expect(200);
+    expect(res.body.wallet).toMatchObject({ plan: 0, addon: 0, frozen: false });
+    expect(res.body.paid).toBe(false);
+
+    const User = require("../src/models/User");
+    const TokenLedger = require("../src/models/TokenLedger");
+    const doc = await User.findById(guestId).lean();
+    expect(doc.points).toBe(0);
+    // 不建钱包 = 不发新人额度（建钱包那一发就是 welcomeTokens 的印钱口）
+    expect(doc.tokenWallet).toBeUndefined();
+    expect(await TokenLedger.countDocuments({ user: doc._id })).toBe(0);
+  });
+
+  test("游客身份期间游戏券 = 0：绕过闸直接问服务层也拿不到月度券", async () => {
+    const gameTicket = require("../src/services/gameTicket.service");
+    const GameTicketGrant = require("../src/models/GameTicketGrant");
+    const t = await gameTicket.balance(guestId);
+    expect(t).toMatchObject({ granted: 0, left: 0, limit: 6 });
+    expect(await GameTicketGrant.countDocuments({ userId: guestId, source: "monthly" })).toBe(0);
   });
 });
 
@@ -258,6 +343,12 @@ describe("正式用户不受影响", () => {
     const publish = await request(app).post("/api/branch/videos").set(authHeader(token)).send({});
     expect(publish.status).toBe(400);
     expect(publish.body.code).not.toBe("GUEST_FORBIDDEN");
+
+    // 游客闸不误伤正式账号：游戏大厅与能力位 health 都照常
+    const tickets = await request(app).get("/api/game/tickets").set(authHeader(token)).expect(200);
+    expect(tickets.body.left).toBe(6);
+    const health = await request(app).get("/api/ark/health").expect(200);
+    expect(health.body.ok).toBe(true);
   });
 
   test("schema 必填校验对正式账号照旧（username/email 仍 required）", async () => {
@@ -333,6 +424,12 @@ describe("POST /api/auth/guest/upgrade", () => {
     expect(doc.displayName).toBe("升级后");
     expect(doc.points).toBe(1000);
     expect(await PointsLedger.countDocuments({ user: doc._id, reason: "signup" })).toBe(1);
+    // ★ 券与 AI 额度也是升级后才发：游客期间不建钱包、不懒发券（见「只能浏览视频」那一组）；
+    //   变正式账号后的第一次触达才真的发新人额度（170000 welcome + 当天 2000）与当月 6 张券。
+    const walletRes = await request(app).get("/api/me/wallet").set(authHeader(res.body.token)).expect(200);
+    expect(walletRes.body.wallet.plan + walletRes.body.wallet.addon).toBe(172_000);
+    const ticketsRes = await request(app).get("/api/game/tickets").set(authHeader(res.body.token)).expect(200);
+    expect(ticketsRes.body).toMatchObject({ granted: 6, left: 6 });
     // 用户还是一条，没有新建账号
     expect(await User.countDocuments({})).toBe(1);
   });

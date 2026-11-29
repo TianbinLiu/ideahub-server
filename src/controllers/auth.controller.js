@@ -364,6 +364,21 @@ function getAuthCapabilities(req, res) {
     // guestUpgrade 是游客能绑定成正式账号的通道；开关关掉时一并给空数组。
     guestEnabled: guestAccountsEnabled(),
     guestUpgrade: guestAccountsEnabled() ? ["email", "phone"] : [],
+    // ★ 游客能力位（2026-11-29 第二版，主人口径：**游客只能点击手机入口去浏览视频**）。
+    //   App 读这里决定摆什么，不在客户端硬编码 —— 服务端改规则不用发版。
+    //   browse=true 是游客唯一允许的一类：视频流 / 作品详情 / 分区 / 评论读 / 搜索；
+    //   play=false：/api/game 全部（大厅 / 房间 / 观战 / 对局 / 券）403；
+    //   aiGenerate=false：/api/ark /api/tts /api/minimax /api/runway /api/asr、数字人 / 客服聊天、
+    //     老师里的生成类，全部 403（读端点与 health 照旧）；
+    //   aiCredits / tickets = 0：游客身份期间恒为 0（不建钱包、不懒发券），升级成正式账号那一刻才发。
+    guests: {
+      browse: true,
+      play: false,
+      write: false,
+      aiGenerate: false,
+      aiCredits: 0,
+      tickets: 0,
+    },
     fallback: {
       forceOauth,
       forceOauthInCn,

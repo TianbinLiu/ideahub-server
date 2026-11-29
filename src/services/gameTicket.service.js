@@ -174,6 +174,10 @@ async function ensureTickets(userId, now = new Date()) {
   const cycle = cycleOf(now);
   // granted 为 0 才试发：每月一次的唯一键抢下来之后这里恒为 6，后面每次读都只是一次查询
   if (Number(row.granted) === 0 && config.MONTHLY_TICKETS > 0) {
+    // ★ 游客不发券（2026-11-29 主人口径：游客不给券；「一切都是 0」，升级成正式账号后才发）。
+    //   闸已经把 /api/game 整段拦了，这里是第二道兜底：以后万一有别的读路径碰券，也不会给游客懒发出 6 张。
+    //   只在「这个月还没发过」时多查一次，正式账号的开销可以忽略。
+    if (await User.exists({ _id: userId, guest: true })) return row;
     await mint({ userId, source: "monthly", refId: cycle, count: config.MONTHLY_TICKETS, memo: `月度游戏券 ${cycle}`, now });
     row = await GameTicket.findOne({ userId, cycle }).lean();
   }

@@ -2109,7 +2109,7 @@ body `{ roles: [{ label, desc }] }`（**1~9 条**，见上面 `roles` 的铁则 
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/auth/capabilities` | 无需鉴权。服务端用 `detectRegion(req)` 认**请求的出口 IP**，返回 `{ region, country, emailPasswordEnabled, oauthEnabled, phoneEnabled, providers[] }`。大陆 IP 关掉 `oauthEnabled`（Google 在墙内点了只会转圈）；短信通道没真配则 `phoneEnabled=false`（不摆发不出码的死按钮）。可用 `AUTH_FORCE_OAUTH` / `AUTH_FORCE_OAUTH_IN_CN` 强制覆盖。**2026-11-29 起还返回游客能力位** `guestEnabled`（总开关）与 `guestUpgrade: ["email","phone"]`（游客可绑定成正式账号的通道） |
+| GET | `/api/auth/capabilities` | 无需鉴权。服务端用 `detectRegion(req)` 认**请求的出口 IP**，返回 `{ region, country, emailPasswordEnabled, oauthEnabled, phoneEnabled, providers[] }`。大陆 IP 关掉 `oauthEnabled`（Google 在墙内点了只会转圈）；短信通道没真配则 `phoneEnabled=false`（不摆发不出码的死按钮）。可用 `AUTH_FORCE_OAUTH` / `AUTH_FORCE_OAUTH_IN_CN` 强制覆盖。**2026-11-29 起还返回游客能力位** `guestEnabled`（总开关）、`guestUpgrade: ["email","phone"]`（游客可绑定成正式账号的通道）与 `guests`（游客能做什么，见下面「游客账号」一节） |
 
 ★ **客户端不得自行判断地区**：判据（国家库 + 上面两个强制开关）全在服务端，两边各判一次
 必然分叉，而且客户端那份还能被随便改。探测失败就退到最小集（邮箱 + 密码）。
@@ -2246,9 +2246,26 @@ App 启动页「以游客身份进入」：**设备键 → 服务端匿名账号
 
 ★ **合成身份**：`username = guest_<hash12>`、`email = guest_<hash16>@guest.ideahub.local`、`displayName = 游客<4位>`。`User.username/email` 的 `required` 改成按模型级 flag 判断（`guest===true` 时放宽），游客落库前由 `pre("validate")` 钩子填合成值 —— 所以**正式用户的必填校验与线上唯一索引一寸没动**，老用户没有 `guest` 字段一律按正式账号（判否定）。
 
-★ **点数**：游客建号时 `points: 0`，不写 signup 账本；升级成正式账号那一拍才补 `SIGNUP_GRANT_POINTS` 并写唯一一条 `signup` 分录（与注册同一个「唯一印钱口」）。
+★ **点数 / 券 / AI 额度在游客身份期间全是 0**（2026-11-29 主人口径：「不给券和 AI 额度」）：
 
-★ **能力位**：`GET /api/auth/capabilities` 返回 `guestEnabled` 与 `guestUpgrade`。`GUEST_ACCOUNTS=off` 时 `guestEnabled:false`、`guestUpgrade:[]`，`POST /api/auth/guest` 回 `503 GUEST_ACCOUNTS_OFF`（已发出去的游客 token 不受影响，只是不再发新的）。
+- 点数：游客建号时 `points: 0`，不写 signup 账本；升级成正式账号那一拍才补 `SIGNUP_GRANT_POINTS` 并写唯一一条 `signup` 分录（与注册同一个「唯一印钱口」）。
+- 游戏券：游客不懒发月度券（`gameTicket.ensureTickets` 的游客分支直接跳过），绕过闸直接问服务层也是 0；升级后第一次读 `GET /api/game/tickets` 才发当月 6 张。
+- AI 额度：游客**不建钱包**（`tokenWallet.ensureWallet` 建钱包那一发就是 welcomeTokens 的印钱口）；`GET /api/me/wallet` 对游客回 200 + `{ plan:0, addon:0, frozen:false }` 的只读快照、不落库。升级成正式账号后的第一次触达才发新人额度（welcome 170,000 + 当天 2,000）。
+
+★ **能力位**：`GET /api/auth/capabilities` 返回 `guestEnabled`、`guestUpgrade`，以及 `guests` —— 游客能做什么的机器可读版本，App 不硬编码：
+
+```jsonc
+"guests": {
+  "browse": true,        // 唯一允许的一类：视频流 / 作品详情 / 分区 / 评论读 / 搜索
+  "play": false,         // /api/game 全部（大厅 / 房间列表 / 观战 / 对局 / 券）→ 403
+  "write": false,        // 评论 / 点赞 / 关注 / 发布 / 私信 / 充值 / 上传…
+  "aiGenerate": false,   // /api/ark /api/tts /api/minimax /api/runway /api/asr、聊天 / 客服 / 老师里的生成类 → 403
+  "aiCredits": 0,        // AI token 额度：游客期间恒为 0（升级后才发）
+  "tickets": 0           // 游戏券：游客期间恒为 0（升级后才发当月 6 张）
+}
+```
+
+`GUEST_ACCOUNTS=off` 时 `guestEnabled:false`、`guestUpgrade:[]`，`POST /api/auth/guest` 回 `503 GUEST_ACCOUNTS_OFF`（已发出去的游客 token 不受影响，只是不再发新的）；`guests` 照旧返回（它描述「游客一旦存在会是什么能力」，不是开关）。
 
 ★ **升级错误码**：
 
@@ -2262,8 +2279,24 @@ App 启动页「以游客身份进入」：**设备键 → 服务端匿名账号
 
 ★ **升级语义**：原地改身份，**不新建 User、不迁移任何数据**（`_id` 不变，卡组 / 对局 / 通知 / 钱包都还在原账号下）；`tokenVersion++` 让旧游客 token 立刻 401，回包给新 token；`guestKeyHash` **保留** —— 同一台设备再用 `/api/auth/guest` 会拿回这个已升级的账号（`user.guest:false`），不会在旁边多开一个游客。升级必须验码（不验码的「直接绑邮箱/手机号」等于让别人替你占住一个身份：邮箱真正的主人以后注册不了、手机号主人会登录进你的账号）。`username` 必填（游客期间的 `guest_xxx` 只是占位，本仓没有改名接口）；`password ≥ 6`；`displayName` 可选（≤ 32 字符，不传就保留游客昵称）。合成邮箱（`*@guest.ideahub.local` / `*@no-email.ideahub.local`）不允许拿来绑定 —— 收不到码，也永远没法找回。
 
-★ **能力位拦截（游客不能做的写操作）**：这些前缀下的 `POST/PUT/PATCH/DELETE` 对游客统一回
-`403 { ok:false, code:"GUEST_FORBIDDEN", message:"游客账号不能执行此操作，请先绑定手机号或邮箱", details:{ bind:"/api/auth/guest/upgrade/start" } }`：
+★ **拦截（2026-11-29 主人口径：游客只能点手机入口浏览视频）**：统一回
+`403 { ok:false, code:"GUEST_FORBIDDEN", message:"…", details:{ bind:"/api/auth/guest/upgrade/start", feature:"game|ai|write" } }`
+（`message` 三类各一句；`feature` 给 App 选文案，`bind` 永远只指升级入口）。
+
+**① 游戏全拦**：`/api/game` **全部方法**（大厅 / 公开房列表 / 房间快照 / 观战 / 排队 / 对局 / 券）—— 连 `GET` 也 403，`feature:"game"`。「不可游玩」不能只拦写：能看大厅就等于能点进去。
+
+**② AI 生成拦**（只拦写请求，读端点照旧）：
+
+```
+/api/ark        /api/tts        /api/asr        /api/minimax        /api/runway
+/api/companion/chat   /api/support/chat   /api/arena/suggest
+/api/chat（会话的写；「整理记忆」会调模型）
+/api/tutor（TUTOR_ENABLED 时的全部写：建课 / 出题 / 试教 / 上课 / 整理 / 直传票；POST /referral 引流埋点除外）
+```
+
+`GET /api/ark/health`、`GET /api/tts/voices`、`/api/minimax/health`、`/api/runway/health`、任务与账单查询这类**读**都放行（App 开机的档位探测靠它们）。
+
+**③ 写操作拦**（`POST/PUT/PATCH/DELETE`）：
 
 ```
 /api/ideas  /api/users  /api/messages  /api/groups  /api/workshop  /api/scenarios
@@ -2273,7 +2306,9 @@ App 启动页「以游客身份进入」：**设备键 → 服务端匿名账号
 /api/pay（下单 / 充值 / Play 兑换；渠道回调 /play/rtdn、/callback/:channel 除外）
 ```
 
-**刻意放行**（游客就是来玩和逛的）：`/api/game` 全部（对局 / 大厅）、`/api/ark` `/api/minimax` `/api/runway`（AI 生成能用，受限的是「发布」）、`/api/companion` `/api/chat` `/api/support` `/api/asr` `/api/tts` `/api/tutor`、`/api/notifications`、`/api/me`（改资料 / 头像 / 注销 / 协议）、`/api/branch/reports` 与 `/api/takedown`（举报 / 维权，安全出口）。公开写也放行：`POST /api/branch/videos/:id/play`（播放计数）、`POST /api/branch/assets/:kind/:key/view`（浏览计数）—— 都不需要账号。
+（`ideas / scenarios / personas / workshop / speaking-style / standpoint` 里的 AI 生成端点也在这张名单里，一并被拦。）
+
+**刻意放行**（游客就是来刷视频的）：视频流 / 作品详情 / 分区 / 评论读 / 搜索 / 用户主页 / 通知 / 自己的资料（改昵称头像、注销、签协议）/ 举报与维权（`/api/branch/reports`、`/api/takedown`）/ 客服工单与反馈（安全出口，不烧模型）。公开写也放行：`POST /api/branch/videos/:id/play`（播放计数）、`POST /api/branch/assets/:kind/:key/view`（浏览计数）—— 都不需要账号。
 
 ★ **限流**（游客是零成本注册，必须按 IP + 设备键两个维度）：
 
