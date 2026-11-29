@@ -14,6 +14,11 @@ function authDebug(...args) {
 }
 
 async function requireAuth(req, res, next) {
+  // ★ 游客写操作闸（middleware/guest.js 的 guestWriteGate）会先替路由跑一次 requireAuth，
+  //   成功后打上 _guestGateAuth。路由自己再挂的 requireAuth 看到这个标记就直接放行 ——
+  //   同一请求同一个 user，不必再查一次库（每个被闸挡的写请求少一趟 User.findById）。
+  //   标记只由那道闸设置，optionalAuth 等其它来源不会误命中。
+  if (req.user && req._guestGateAuth === true) return next();
   try {
     const header = req.headers.authorization || "";
     const [type, token] = header.split(" ");
@@ -34,7 +39,8 @@ async function requireAuth(req, res, next) {
 
     // ★ select 里必须带 banned：漏了的话下面的封禁检查读到 undefined → 恒判「没封」，
     //   整道门静默失效且一个错都不报（与 addComment 里 select visibility 是同一形状的坑）
-    const user = await User.findById(userId).select("_id username email role bio avatarUrl createdAt tokenVersion joinedGroupSlugs deactivatedAt banned");
+    // ★ guest 也是同一形状：漏了它，游客写操作闸读到的 guest 恒 undefined，游客就什么都能干。
+    const user = await User.findById(userId).select("_id username email role bio avatarUrl createdAt tokenVersion joinedGroupSlugs deactivatedAt banned guest guestExpiresAt");
     if (!user) {
       authDebug("User not found:", userId);
       throw new AppError({
@@ -140,7 +146,7 @@ async function optionalAuth(req, res, next) {
     // ★ 固定算法：不写 algorithms 时 jsonwebtoken 会按 token 头部的 alg 字段来验，
     //   这正是 alg 混淆攻击的入口（如把 HS256 换成别的对称算法试探）。我们只签 HS256。
     const payload = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] });
-    const user = await User.findById(payload.sub).select("_id username email role bio createdAt tokenVersion joinedGroupSlugs deactivatedAt banned");
+    const user = await User.findById(payload.sub).select("_id username email role bio createdAt tokenVersion joinedGroupSlugs deactivatedAt banned guest guestExpiresAt");
     // 已注销 / 已封禁账号当匿名处理：不挂 req.user，也不阻塞公开接口。
     // ★ 封禁在这里降级成匿名而不是 403：optionalAuth 挂的全是「匿名本来就能看」的
     //   公开端点，403 会把公开页面也炸掉 —— 封禁挡的是「以这个身份行事」，

@@ -14,13 +14,9 @@ const { grantSignupBonus } = require("../services/points.service");
 //   而它带来的故障（那个账号永远 @ 不到）是静默的，谁也不会想到去查邮箱验证码注册这条路。
 const { normalizeNewUsername } = require("../utils/username");
 
-// 归一手机号：去空格/连字符，去掉 +86 / 86 前缀，只留 11 位。
-function normPhone(p) {
-  return String(p || "").replace(/[\s-]/g, "").replace(/^\+?86/, "");
-}
-function isCnMobile(p) {
-  return /^1[3-9]\d{9}$/.test(p);
-}
+// 手机号归一 / 大陆号判定：唯一实现在 utils/phone.js（游客绑定手机号也要用同一套，别各写一份）
+const { normPhone, isCnMobile } = require("../utils/phone");
+
 // 手机注册用户的用户名：不从手机号派生（用户名是公开的，派生会泄露号码），随机生成并去重。
 async function makeUniquePhoneUsername() {
   for (let i = 0; i < 20; i++) {

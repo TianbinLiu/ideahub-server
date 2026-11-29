@@ -4,6 +4,8 @@ const mongoose = require("mongoose");
 const { SIGNUP_GRANT_POINTS } = require("../config/points");
 // 大小写不敏感索引的 collation 与查询侧同源，别再手抄字面量（见 utils/username.js）
 const { CI_COLLATION } = require("../utils/username");
+// 游客合成身份（hash 派生）的唯一实现；本文件只负责「游客没有真身份时把它填上」
+const { guestIdentityOf } = require("../utils/guest");
 
 const live2dComponentSettingsSchema = new mongoose.Schema(
   {
@@ -34,8 +36,27 @@ const siteComponentsSchema = new mongoose.Schema(
 
 const userSchema = new mongoose.Schema(
   {
-    username: { type: String, required: true, trim: true, unique: true },
-    email: { type: String, required: true, trim: true, unique: true },
+    // ★ 必填校验对游客放宽（2026-11-29 游客账号）：游客没有真实用户名 / 邮箱，
+    //   但**唯一索引与 required 的语义对正式用户一点没变**（required 是个函数，guest!==true 时照旧必填）。
+    //   游客落库时由下面的 pre-validate 钩子填一套由设备键 hash 派生的合成值（与服务层建号共用
+    //   utils/guest.guestIdentityOf），
+    //   所以线上唯一索引照样成立 —— 没有改成 sparse，也就不需要动生产库的索引。
+    username: {
+      type: String,
+      required: function requiredForNamedUsers() {
+        return this.guest !== true;
+      },
+      trim: true,
+      unique: true,
+    },
+    email: {
+      type: String,
+      required: function requiredForNamedUsers() {
+        return this.guest !== true;
+      },
+      trim: true,
+      unique: true,
+    },
 
     passwordHash: { type: String, default: "" },
   tokenVersion: { type: Number, default: 0 },
@@ -93,6 +114,27 @@ const userSchema = new mongoose.Schema(
     //   而互相冲突）——保持 undefined，sparse 才生效。存归一化后的 11 位大陆手机号。
     phone: { type: String, unique: true, sparse: true, trim: true },
     phoneVerified: { type: Boolean, default: false },
+
+    // ── 游客账号（2026-11-29，真实游客登录）────────────────────────────────
+    // ★ 判据只有 `guest === true`：老用户没有这个键 = 正式账号（判否定，别用 $eq:false 查 ——
+    //   那样会把全部存量用户漏掉）。正式账号也显式落 false，便于后台按 true 扫。
+    guest: { type: Boolean, default: false, index: true },
+    // ★ 设备键的 sha256（含 pepper，见 utils/guest.js），**库里不存明文**。
+    //   sparse+unique：普通用户没有这个键，不参与唯一性；同一台设备重复 POST /api/auth/guest
+    //   由它保证「并发也只建出一个账号」。
+    //   升级成正式账号后**保留**：同一台设备再用 /api/auth/guest 会拿回同一个（已升级的）账号，
+    //   而不是多开一个游客 —— 这是幂等的一部分，别在升级里 $unset 它。
+    guestKeyHash: { type: String, trim: true },
+    /** 游客有效期（滑动续期；过期后 /api/auth/guest 建新账号，旧数据留给清理脚本标记） */
+    guestExpiresAt: { type: Date, default: null },
+    guestCreatedAt: { type: Date, default: null },
+    /** 最后一次用设备键换 token 的时间（清理脚本判「长期不活跃」用它，别用 updatedAt —— 改昵称也会动它） */
+    guestLastSeenAt: { type: Date, default: null },
+    /** 升级成正式账号的时间；有值 = 已经不是游客 */
+    guestUpgradedAt: { type: Date, default: null },
+    /** 过期 / 被标记待清理的时间（清理先只打标记，不删数据，见 scripts/markInactiveGuests.js） */
+    guestExpiredAt: { type: Date, default: null },
+    guestPurgeMarkedAt: { type: Date, default: null },
 
     // ✅ 账号注销（软删除）：只打时间戳标记，不删任何内容数据，可恢复。
     // null = 正常账号；有值 = 已注销，auth 中间件一律视为未授权。
@@ -236,7 +278,28 @@ userSchema.pre("save", async function assignUid() {
   this.uid = await generateUid(async (uid) => !!(await this.constructor.exists({ uid })));
 });
 
+// ★ 游客没有真实身份：username/email 在 schema 上对 guest 放宽了 required，
+//   这里在**校验之前**把 hash 派生的合成值填上 —— 于是「游客也能落库」与
+//   「username/email 的唯一索引对所有人成立」两件事同时满足。
+//   一处实现：拿哪几个值只问 utils/guest.guestIdentityOf（服务层建号也调它，别再手抄格式）。
+userSchema.pre("validate", function fillGuestIdentity() {
+  if (this.guest !== true) return;
+  if (!this.guestKeyHash) {
+    this.invalidate("guestKeyHash", "guestKeyHash is required for guest accounts");
+    return;
+  }
+  const identity = guestIdentityOf(this.guestKeyHash);
+  if (!this.username) this.username = identity.username;
+  if (!this.email) this.email = identity.email;
+  if (!this.displayName) this.displayName = identity.displayName;
+});
+
 userSchema.index({ username: 1 }, { name: "username_ci", collation: CI_COLLATION, unique: true });
+
+// 设备键 hash 的唯一索引（游客幂等 + 并发建号兜底）。
+// ★ sparse：正式用户没有 guestKeyHash 字段，不该互相撞唯一性。
+// ★ 老库没有这条索引 —— mongoose autoIndex 会在启动时补建（只建缺失的，不动已有的）。
+userSchema.index({ guestKeyHash: 1 }, { name: "guest_key_hash_unique", unique: true, sparse: true });
 
 // ★ displayName 的同款索引，服务的是**找人搜索里的"精确档"**
 //   （users.controller 的 searchUsers 单独发的那条等值查询）。

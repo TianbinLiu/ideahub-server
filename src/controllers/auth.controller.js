@@ -9,16 +9,25 @@ const { signToken } = require("../utils/jwt");
 const { normalizeNewUsername, CI_COLLATION } = require("../utils/username");
 const { grantSignupBonus } = require("../services/points.service");
 const { countryOf, regionOf } = require("../utils/geo");
+// 游客总开关：能力位 guestEnabled 与 /api/auth/guest 的 503 读同一处（utils/guest 一处实现）
+const { guestAccountsEnabled } = require("../utils/guest");
 
 function serializeAuthUser(user) {
+  const guest = user.guest === true;
   return {
     _id: user._id,
     username: user.username,
     uid: user.uid ?? null,
-    email: user.email,
+    // ★ 游客的 email 是 hash 派生的合成地址（guest_xxx@guest.ideahub.local），不能用来登录，
+    //   也不该出现在界面上 —— 对外一律给 ""（判否定：缺邮箱）。升级绑定后 guest=false，给真实值。
+    email: guest ? "" : user.email,
     role: user.role,
     avatarUrl: user.avatarUrl || "",
     hasPassword: Boolean(user.passwordHash),
+    // 游客标记（2026-11-29）：正式账号恒为 false；App 拿它决定要不要显示「绑定账号」入口。
+    guest,
+    // 游客有效期（ISO）：滑动续期，每次 POST /api/auth/guest 刷新；正式账号为 null。
+    guestExpiresAt: guest && user.guestExpiresAt ? new Date(user.guestExpiresAt).toISOString() : null,
     // 同意到哪一版用户协议（空串 = 没同意过）。App 端登录/冷启动拿它对账：
     // 服务端已有当前版本就不再弹补签门（POST /api/me/accept-terms 是写入口）
     termsAcceptedVersion: user.termsAcceptedVersion || "",
@@ -191,7 +200,7 @@ async function login(req, res, next) {
 
 async function me(req, res, next) {
   try {
-    const user = await User.findById(req.user._id).select("_id username uid email role avatarUrl passwordHash termsAcceptedVersion ipRegion");
+    const user = await User.findById(req.user._id).select("_id username uid email role avatarUrl passwordHash termsAcceptedVersion ipRegion guest guestExpiresAt");
     if (!user) {
       throw new AppError({
         code: CODES.UNAUTHORIZED,
@@ -351,6 +360,10 @@ function getAuthCapabilities(req, res) {
     oauthEnabled: oauthEnabled && providers.length > 0,
     phoneEnabled,
     providers,
+    // 游客登录（2026-11-29）：App 先探这一位再决定摆不摆「以游客身份进入」。
+    // guestUpgrade 是游客能绑定成正式账号的通道；开关关掉时一并给空数组。
+    guestEnabled: guestAccountsEnabled(),
+    guestUpgrade: guestAccountsEnabled() ? ["email", "phone"] : [],
     fallback: {
       forceOauth,
       forceOauthInCn,
@@ -359,4 +372,15 @@ function getAuthCapabilities(req, res) {
 }
 
 
-module.exports = { register, login, me, setPassword, changePassword, logoutAllSessions, getAuthCapabilities };
+module.exports = {
+  register,
+  login,
+  me,
+  setPassword,
+  changePassword,
+  logoutAllSessions,
+  getAuthCapabilities,
+  // ★ 给 controllers/guest.controller 用：游客与正式登录必须是**同一个**序列化器（同形），
+  //   两边各写一份的话，加字段（如 guest / termsAcceptedVersion）迟早只加一边。
+  serializeAuthUser,
+};

@@ -145,6 +145,45 @@ app.use("/api/client-events", require("./routes/clientEvents.routes"));
 // 出片地区（2026-10-26）：GET /api/video/zone —— 这次请求按哪个地区算、这台服务器在这个地区给得出哪几家视频供应商。
 // 免登录（开机就要决定摆哪几档，在登录之前）、no-store；App 先看 /api/ark/health 的 videoZone 能力位再来问
 app.use("/api/video", require("./routes/videoZone.routes"));
+
+// ── 游客写操作闸（2026-11-29 游客账号）────────────────────────────────────
+// 游客能看、能玩（大厅/对局）、能聊天、能补资料；**不能**发布 / 评论 / 关注 / 私信 / 购买等写操作。
+// 名单集中在这一处（判定实现只有 middleware/guest.js 一份）：注释里写清「为什么」，
+// 新加一条写路由时先看它落在哪个前缀 —— 落在下面这些前缀里自动被拦，不在名单里的要重新回答
+// 「游客能不能打它」（答错不会报错，只会悄悄多开口子）。
+// 刻意**不**在名单里：
+//   /api/game                 对局 / 大厅全通（游客要能玩）
+//   /api/ark /api/minimax /api/runway   AI 生成能用（受限的是「发布」，不是「玩」；免费额度另有门禁）
+//   /api/companion /api/chat /api/support /api/asr /api/tts /api/tutor  聊天 / 客服 / 老师
+//   /api/notifications        通知读取与已读
+//   /api/me                   改资料 / 头像 / 注销 / 协议留痕
+//   /api/branch/reports、/api/takedown   举报与维权（安全出口，游客也要能用）
+const { guestWriteGate } = require("./middleware/guest");
+const GUEST_WRITE_BLOCKED_PREFIXES = [
+  "/api/ideas", // 发点子 / 评论 / 点赞 / 收藏 / 反馈
+  "/api/users", // 关注 / 评价 / 注销
+  "/api/messages", // 私信全部
+  "/api/groups", // 小组 / 群聊
+  "/api/workshop", // 工坊模板（发布 / 评论 / 应用）
+  "/api/scenarios", // 情景（创建 / 游玩写回 / 评论）
+  "/api/personas", // 人格（含购买 / 安装）
+  "/api/bounties", // 悬赏
+  "/api/tag-rank", // 榜单 / 投票
+  "/api/memes", // 表情包
+  "/api/live2d-models", // 数字人形象市场
+  "/api/voice-templates", // 声音市场
+  "/api/uploads", // 上传（作品素材）
+  "/api/speaking-style", // 语风档案
+  "/api/standpoint", // 观点助手
+  "/api/me/wallet", // 充值 / 套餐
+];
+for (const prefix of GUEST_WRITE_BLOCKED_PREFIXES) app.use(prefix, guestWriteGate());
+// 支付：/play/rtdn 与 /callback/:channel 都是渠道服务器打来的（没有用户 token），必须放行；
+// 其余写（下单 / 充值 / Play 兑换 / mock 支付）照样拦。
+// ★ callback 用宽松前缀：`/callback/`（空渠道名）本来就不匹配任何路由、应回 404 ——
+//   闸若在这里先要 token 就会变成 401，payOrder.spec 钉着这个形状。
+app.use("/api/pay", guestWriteGate({ allow: [/^\/play\/rtdn$/, /^\/callback(?:\/.*)?$/] }));
+
 app.use("/api/ideas", ideaRoutes);
 app.use("/api/search", require("./routes/search.routes"));
 app.use("/api/feed", require("./routes/feed.routes"));
@@ -165,6 +204,17 @@ app.use("/api/notifications", notificationsRoutes);
 const reportRoutes = require("./routes/report.routes");
 app.use("/api/admin/branch/reports", reportRoutes.adminRouter);
 app.use("/api/branch/reports", reportRoutes.publicRouter);
+
+// 游客写操作闸的 /api/branch 这一段：必须排在公开举报端点（上面）**之后**、branchVideo 等路由之前
+// —— 排前面会把 /api/branch/reports 一起拦掉（游客连举报都做不了），排路由后面则一次都不生效。
+// 放行的两个公开写：播放计数 `/videos/:id/play` 与卡片/卡组浏览量 `/assets/:kind/:key/view`
+// —— 都不需要账号，游客看东西照常计数（controller 里 optionalAuth 本来就允许匿名）。
+app.use("/api/branch", guestWriteGate({
+  allow: [
+    /^\/videos\/[^/]+\/play$/,
+    /^\/assets\/[^/]+\/[^/]+\/view$/,
+  ],
+}));
 
 // NCII 移除请求（TAKE IT DOWN Act §3）。★ 公开那条**免登录**：受害者通常不是我们的用户。
 //   管理端这条同样要排在 `app.use("/api/admin", adminRoutes)` 之前，理由与上面逐字相同。
