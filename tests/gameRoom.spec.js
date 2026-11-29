@@ -196,11 +196,13 @@ describe("建房：座位数由模式锁死，房号 6 位", () => {
     const doc = await GameRoom.findOne({ code: room.code }).lean();
     expect(JSON.stringify(doc)).not.toMatch(/@test\.local/);
     expect(JSON.stringify(doc)).not.toMatch(new RegExp(u.username));
-    // 回合引擎（2026-11-23）起成员多了 hp（开局 100）；除它之外仍然只有 id / ready / joinedAt
+    // 回合引擎（2026-11-23）起成员多了 hp（开局 100）；创意对对碰（2026-11-29）起多了一格
+    // deck（经典房恒 null —— 卡组只在 duel 房有）。除这三格外仍然只有 id / ready / joinedAt。
     expect(doc.members[0]).toEqual({
       userId: doc.members[0].userId,
       ready: true,
       hp: 100,
+      deck: null,
       joinedAt: expect.any(Date),
     });
   });
@@ -650,7 +652,9 @@ describe("能力位与总开关", () => {
     const h = await request(app).get("/api/ark/health").expect(200);
     expect(h.body).toMatchObject({
       gameRooms: true,
-      gameRoomModes: ["match4", "match8", "custom"],
+      // ★ 2026-11-29 起多了 duel4 / duel8（创意对对碰）；老 App 不读这个数组（它自己写死 4/8/custom），
+      //   App 认入口看的是 `gameDuel` 那一位（见 tests/gameDuel.spec.js）。
+      gameRoomModes: ["match4", "match8", "duel4", "duel8", "custom"],
       gameRoomMaxSeats: 8,
       // SSE 推送（2026-11-23，tests/gameRoomStream.spec.js）：有 /rooms/:code/stream
       gameRoomStream: true,

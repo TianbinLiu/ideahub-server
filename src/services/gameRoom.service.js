@@ -55,12 +55,72 @@ const GameQueue = require("../models/GameQueue");
 const User = require("../models/User");
 const config = require("../config/gameRoom");
 const { START_HP } = require("../config/gameRound");
+const gameDuel = require("../config/gameDuel");
+// 段时长（每段 10 秒，与经典同一个数）：房间快照里 duel 房要报给 App（HUD 的段时钟）
+const { SEGMENT_SECONDS } = require("../config/gameScoring");
 
 const QUEUE_PURGE_INTERVAL_MS = 10 * 1000;
 
 /** 失败结果。`status` 是 HTTP 状态码，路由直接照着回 */
 function fail(code, status, message, extra = {}) {
   return { ok: false, code, status, message, ...extra };
+}
+
+/**
+ * 请求体里的 `deck`（创意对对碰的卡组）→ 解析 + 校验（**唯一入口**：排队 / 建房 / 进房 / 准备四处共用）。
+ * @param {*} raw `body.deck`
+ * @param {{required:boolean}} opts `required` = 这一处没有卡组就不该往下走（duel 的排队 / duel 房的开局）
+ * @returns {{ok:true, deck:?object} | {ok:false, code:"BAD_DECK", ...}}
+ *   `deck` 为 null = 没带且不要求（经典房间、老客户端）。
+ * ★ 失败一律 `BAD_DECK` + 一个原因码（8 个码见 config/gameDuel.DECK_ISSUES）：App 按码说人话，
+ *   不认 message（那句话是给日志 / 排查看的）。
+ */
+function deckInputOf(raw, { required = false } = {}) {
+  if (raw === undefined || raw === null) {
+    if (!required) return { ok: true, deck: null };
+    const missing = gameDuel.parseDeck(null);
+    return fail("BAD_DECK", 400, "deck is required for this mode", {
+      reason: missing.reason,
+      need: missing.need,
+      actual: missing.actual,
+    });
+  }
+  const parsed = gameDuel.parseDeck(raw);
+  if (!parsed.ok) {
+    return fail("BAD_DECK", 400, `deck is invalid (${parsed.reason})`, {
+      reason: parsed.reason,
+      ...(parsed.need !== undefined ? { need: parsed.need } : {}),
+      ...(parsed.actual !== undefined ? { actual: parsed.actual } : {}),
+      ...(parsed.cardIds ? { cardIds: parsed.cardIds } : {}),
+      ...(parsed.message ? { detail: parsed.message } : {}),
+    });
+  }
+  return { ok: true, deck: parsed.deck };
+}
+
+/** 两个卡组是不是同一套（身份 = id + hash；重连 / 准备时用来判断"你没换成别的卡组"） */
+function sameDeck(a, b) {
+  if (!a || !b) return false;
+  return String(a.id || "") === String(b.id || "") && String(a.hash || "") === String(b.hash || "");
+}
+
+/** 落库的卡组 → 对外的形状（房间快照 `members[].deck`；null 稳定，App 不用判字段在不在） */
+function deckViewOf(deck) {
+  if (!deck || !deck.id) return null;
+  return {
+    id: deck.id,
+    name: deck.name || "",
+    cardCount: Number(deck.cardCount) || 0,
+    hash: deck.hash || "",
+    // 卡种计数是"这套卡组的构成"（App 的「人物 5 · 场景 3 · 道具 34」那一行），对其他玩家是公开的
+    counts: deck.counts
+      ? {
+          character: Number(deck.counts.character) || 0,
+          scene: Number(deck.counts.scene) || 0,
+          prop: Number(deck.counts.prop) || 0,
+        }
+      : null,
+  };
 }
 
 function sameId(a, b) {
@@ -282,10 +342,26 @@ async function snapshotOf(room, { viewerId = null, now = Date.now() } = {}) {
   const blocked = startBlockedByOf(room, now);
   const base = new Date(room.lastSeenAt || room.updatedAt || now).getTime();
   const over = room.status === "over";
+  /**
+   * 这一局按哪套规则打（**唯一判据**在 config.gameRoom.rulesOf）。
+   * ★ duel 的三个附加字段只对 duel 有意义，经典房给 null（形状稳定：App 不用先判字段在不在）：
+   *   `maxRounds` = 6（6 段打完 GAME_OVER）、`segmentSeconds` = 10（每段一段片）、
+   *   `rules` 永远给（老客户端忽略它）。
+   */
+  const rules = config.rulesOf(room);
+  const duel = rules === "duel";
+  const rounds = room.rounds || [];
+  const current = rounds.length ? rounds[rounds.length - 1] : null;
   return {
     code: room.code,
     roomId: String(room._id),
     mode: room.mode,
+    /** `classic` / `duel`：按哪套规则打（2026-11-29）。★ 与 mode 不是一回事，见 models/GameRoom 的 rules */
+    rules,
+    /** duel：一局最多几段（6）；经典：null（打到剩 ≤2 人） */
+    maxRounds: duel ? gameDuel.SEGMENTS : null,
+    /** duel：每段一段片的固定时长（秒）；经典：null */
+    segmentSeconds: duel ? SEGMENT_SECONDS : null,
     seats: config.capacityOf(room),
     /**
      * `status`：落库的状态（含历史遗留的 `closed`）。
@@ -304,6 +380,16 @@ async function snapshotOf(room, { viewerId = null, now = Date.now() } = {}) {
     requiredPlayers: config.requiredPlayersOf(room),
     memberCount: members.length,
     /**
+     * 回合进度（2026-11-29，断线重连的「缺什么补什么」）。
+     * · `currentRound` = 当前回合（`{ round, phase }`），还没开第 1 回合时 null；
+     * · `roundsPlayed` = 已开过的回合数（= `rounds.length`，含正在打的那一段）。
+     * ★ 为什么房间快照也给这两个数：重连的客户端第一屏是房间（不是回合屏），
+     *   没有这两个数它就只能先打一次 `rounds/current` 再猜「是不是还没开局」——
+     *   而那个端点在没有回合时是 404，被当成了"这局坏了"。
+     */
+    currentRound: current ? { round: current.round, phase: current.phase } : null,
+    roundsPlayed: rounds.length,
+    /**
      * 观众（2026-11-24）：**只给计数**，不给名单（与成员列表同一层纪律：观众是谁与玩法无关，
      * 而每人身上的 `likedByMe` 之类都是成员视角）。`count` 永远是一个数（没有观众时 0）。
      */
@@ -319,8 +405,14 @@ async function snapshotOf(room, { viewerId = null, now = Date.now() } = {}) {
         /**
          * 血量（回合引擎，2026-11-23）。★ 老房间 / 这一版之前建的行没有 hp 字段，
          * 读的时候按 START_HP 兜底 —— 不为此写一次迁移（回合第一次结算会把它落库）。
+         * ★ duel 房报 **null**：没有 HP 这个概念（见 models/GameRoom 的 member.hp ★）。
          */
-        hp: Number.isFinite(m.hp) ? m.hp : START_HP,
+        hp: duel ? null : Number.isFinite(m.hp) ? m.hp : START_HP,
+        /**
+         * 这一局用的卡组（创意对对碰，2026-11-29）：元数据 + 三个卡种计数，**没有卡 id 清单**
+         * （见 config/gameDuel.parseDeck 的 ★）。经典房间永远是 null。
+         */
+        deck: deckViewOf(m.deck),
         isHost: sameId(m.userId, hostId),
         joinedAt: isoOf(m.joinedAt),
       };
@@ -365,20 +457,36 @@ async function createRoomDoc(doc) {
 /**
  * POST /api/game/rooms
  *
- * `{ mode: "match4"|"match8"|"custom", seats?: 2..8, visibility?: "public"|"private" }`
- * · match4 / match8：座位数由模式锁死（4 / 8）。带了 `seats` 且不是那个数 → 400 `SEATS_LOCKED`
+ * `{ mode: "match4"|"match8"|"duel4"|"duel8"|"custom", seats?: 2..8, visibility?: "public"|"private",
+ *    deck?: { id, name, cardCount, hash, cardIds?, cards? } }`
+ * · match4 / match8 / duel4 / duel8：座位数由模式锁死（4 / 8）。带了 `seats` 且不是那个数 → 400 `SEATS_LOCKED`
  *   （**不静默忽略**：客户端以为建了 6 人局、服务端给 4 座，这种错一句都没有还查不出来）；
- * · custom：必须给 2~8 的整数。
+ * · custom：必须给 2~8 的整数（自定义房只有经典规则，`rules: "classic"`）；
+ * · duel4 / duel8（2026-11-29）：`rules: "duel"`，**房主必须带一份合法卡组**（坏卡组 400 `BAD_DECK` +
+ *   原因码，见 config/gameDuel）；`GAME_DUEL=off` 时 503 `GAME_DUEL_OFF`（急停只停新开的局）。
  * · visibility：2026-11-24 起接受 `"public"` / `"private"`，**缺省 private**（老客户端不带这一位 →
  *   建出来的还是私人房；缺省 public 会把每个老用户的自定义房都摆到大厅上）。别的值 → 400
  *   `BAD_VISIBILITY`（不静默当 private：客户端以为建了公开房、结果大厅里找不到，一句错都没有）。
  * · 一个人同时只能在一间房里 → 已经在别的房时 409 `ALREADY_IN_ROOM` + 那间房的码。
  */
-async function createRoom({ userId, mode, seats, visibility, now = Date.now() }) {
+async function createRoom({ userId, mode, seats, visibility, deck, now = Date.now() }) {
   const m = String(mode ?? "").trim();
   if (!config.isMode(m)) {
     return fail("BAD_MODE", 400, `mode must be one of ${config.MODES.join(" / ")}`, { modes: config.MODES.slice() });
   }
+  // ★ 急停只停"新开一局"：已经在打的 duel 房读 / 交片 / 结算照旧（见 config/gameDuel.enabled）
+  if (config.isDuelMode(m) && !gameDuel.enabled()) {
+    return fail("GAME_DUEL_OFF", 503, "duel is temporarily off on this server", { modes: config.enabledModes() });
+  }
+  const rules = config.rulesOfMode(m);
+  /**
+   * ★ 卡组**只对 duel 有意义**（2026-11-29）：经典模式 / 经典房收到 `deck` 一律**忽略**
+   *   （不校验、不落库）。理由不是省事：客户端很可能「手上选着一套卡组」就顺手把它塞进每一发排队 /
+   *   建房请求里，而那一套未必合法（比如只有 30 张的老卡组）—— 经典模式却因此 400 `BAD_DECK`，
+   *   等于让一个新玩法的字段把老玩法挡在门外。
+   */
+  const deckInput = rules === "duel" ? deckInputOf(deck, { required: true }) : { ok: true, deck: null };
+  if (!deckInput.ok) return deckInput;
   // ★ 缺省 private（`undefined` / `null` / 空串都算没给）；显式给别的值整句拒，不猜。
   const rawVisibility = visibility === undefined || visibility === null ? "" : String(visibility).trim();
   let roomVisibility = "private";
@@ -408,27 +516,33 @@ async function createRoom({ userId, mode, seats, visibility, now = Date.now() })
   }
   const room = await createRoomDoc({
     mode: m,
+    rules,
     seats: capacity,
     hostId: userId,
     status: "waiting",
     origin: "create",
     visibility: roomVisibility,
     // ★ 房主建完房自己就是 ready（他按下「建房」就是在说「我要玩」）；客人进来默认没准备
-    members: [{ userId, ready: true, joinedAt: atOf(now) }],
+    members: [{ userId, ready: true, deck: deckInput.deck || null, joinedAt: atOf(now) }],
     lastSeenAt: atOf(now),
   });
   return { ok: true, room: await snapshotOf(room, { viewerId: userId, now }) };
 }
 
 /**
- * POST /api/game/rooms/join —— `{ code }`
+ * POST /api/game/rooms/join —— `{ code, deck? }`
  *
  * 顺序（每条都对应一个明确的码，App 照它说人话）：
  *   码错 / 过期 → 404 `ROOM_NOT_FOUND`；已开局 → 409 `ROOM_ALREADY_STARTED`；
  *   已在房里 → 409 `ALREADY_IN_ROOM`（带快照：重复点击 / 换设备都当「你已经在里面」）；
  *   满员 → 409 `ROOM_FULL`（带 `seats` / `memberCount`）；在别的房里 → 409 `ALREADY_IN_ROOM`。
+ *
+ * ★ `deck`（创意对对碰，2026-11-29）：duel 房**必填**（没有卡组坐不上桌，400 `BAD_DECK` / `empty-deck`），
+ *   **经典房整份忽略**（不校验、不落库：新玩法的字段不该把老玩法挡在门外）。
+ *   卡组在进房这一刻**冻住** —— 进房之后想换一套是 409 `DECK_LOCKED`
+ *   （「匹配中改卡组不影响这一局」，见 setReady）。
  */
-async function joinRoom({ userId, code: rawCode, now = Date.now() }) {
+async function joinRoom({ userId, code: rawCode, deck, now = Date.now() }) {
   await sweepExpired({ now });
   const room = await loadRoom(rawCode, now);
   if (!room) return fail("ROOM_NOT_FOUND", 404, "no room with this code (wrong code, or it has expired)");
@@ -453,6 +567,14 @@ async function joinRoom({ userId, code: rawCode, now = Date.now() }) {
   if (active && !sameId(active._id, room._id)) {
     return fail("ALREADY_IN_ROOM", 409, "you are already in another room", { roomCode: active.code, roomId: String(active._id) });
   }
+  /**
+   * ★ 卡组排在「已经在里面 / 满员 / 在别的房里」之后才判：那三种都是**这间房本身**的回答
+   *   （重复点击、房满了、你人在别处），不该被一份卡组先挡成 400 —— 客户端会以为重试能好。
+   * ★ 经典房忽略 `deck`（见函数头 ★）：只判 duel 房。
+   */
+  const duelRoom = config.rulesOf(room) === "duel";
+  const deckInput = duelRoom ? deckInputOf(deck, { required: true }) : { ok: true, deck: null };
+  if (!deckInput.ok) return deckInput;
   // ★ 容量与「没在里面」都写进**同一个**带条件的原子更新：两个人同时点进最后一个空位时，
   //   只有一个能成功（另一个落到下面的重新判因）。先查后写会两个人一起进去 = 5/4 人。
   // ★ 同一次更新里把自己从**观众席**拉出来（2026-11-24）：两张名单互斥 —— 先观战再看入局
@@ -465,7 +587,7 @@ async function joinRoom({ userId, code: rawCode, now = Date.now() }) {
       $expr: { $lt: [{ $size: "$members" }, config.capacityOf(room)] },
     },
     {
-      $push: { members: { userId, ready: false, joinedAt: atOf(now) } },
+      $push: { members: { userId, ready: false, deck: deckInput.deck || null, joinedAt: atOf(now) } },
       $pull: { spectators: { userId } },
       $set: { lastSeenAt: atOf(now) },
     },
@@ -533,8 +655,15 @@ async function leaveRoom({ userId, code: rawCode, now = Date.now() }) {
   };
 }
 
-/** POST /api/game/rooms/:code/ready —— `{ ready: boolean }`（只认布尔，不猜 0/1/"true"） */
-async function setReady({ userId, code: rawCode, ready, now = Date.now() }) {
+/**
+ * POST /api/game/rooms/:code/ready —— `{ ready: boolean, deck? }`（ready 只认布尔，不猜 0/1/"true"）
+ *
+ * ★ `deck`（创意对对碰，2026-11-29）：可选。给第一次（房间里还没有这套卡组）时校验并落库；
+ *   已经有一套时**只认同一套** —— 换一套回 409 `DECK_LOCKED`（带房间里那一份的元数据）。
+ *   理由：卡组在这一局里是**冻住**的（客户端断线重连靠 "roomCode + playerId + round" 重发手牌，
+ *   换一套卡组就等于换了一副牌，"同一个人两次连回来看见两副手牌"）；而改卡组是进房前的事。
+ */
+async function setReady({ userId, code: rawCode, ready, deck, now = Date.now() }) {
   if (typeof ready !== "boolean") return fail("BAD_READY", 400, "ready must be true or false");
   const room = await loadRoom(rawCode, now);
   if (!room) return fail("ROOM_NOT_FOUND", 404, "no room with this code (wrong code, or it has expired)");
@@ -542,12 +671,28 @@ async function setReady({ userId, code: rawCode, ready, now = Date.now() }) {
   const spectatorDenied = spectatorWriteDenial(room, userId);
   if (spectatorDenied) return spectatorDenied;
   if (room.status !== "waiting") return fail("ROOM_ALREADY_STARTED", 409, "this room has already started", { roomCode: room.code });
-  if (!room.members.some((m) => sameId(m.userId, userId))) {
+  const member = room.members.find((m) => sameId(m.userId, userId));
+  if (!member) {
     return fail("NOT_IN_ROOM", 409, "you are not in this room", { roomCode: room.code });
   }
+  let deckToSet = null;
+  // ★ 经典房忽略 `deck`（与 createRoom / joinRoom 同一条：新玩法的字段不该把老玩法挡在门外）
+  if (config.rulesOf(room) === "duel" && deck !== undefined && deck !== null) {
+    const deckInput = deckInputOf(deck, { required: false });
+    if (!deckInput.ok) return deckInput;
+    deckToSet = deckInput.deck;
+    if (member.deck && member.deck.id && !sameDeck(member.deck, deckToSet)) {
+      return fail("DECK_LOCKED", 409, "the deck is locked for this room (leave and rejoin to change it)", {
+        roomCode: room.code,
+        deck: deckViewOf(member.deck),
+      });
+    }
+  }
+  const set = { "members.$.ready": ready, lastSeenAt: atOf(now) };
+  if (deckToSet) set["members.$.deck"] = deckToSet;
   const updated = await GameRoom.findOneAndUpdate(
     { _id: room._id, status: "waiting", "members.userId": userId },
-    { $set: { "members.$.ready": ready, lastSeenAt: atOf(now) } },
+    { $set: set },
     { returnDocument: "after" },
   );
   if (!updated) return fail("ROOM_ALREADY_STARTED", 409, "this room has already started", { roomCode: room.code });
@@ -561,9 +706,14 @@ async function setReady({ userId, code: rawCode, ready, now = Date.now() }) {
  *   ① 不是房主 → 403 `NOT_HOST`（带 `hostId`，客户端可以据此换个说法）；
  *   ② 已经开过 → 409 `ROOM_ALREADY_STARTED`；
  *   ③ 人数不够 → 409 `NOT_ENOUGH_PLAYERS`（`need` / `have`）；
- *   ④ 有人没准备 → 409 `NOT_ALL_READY`（`waitingOn` = 还没点准备的那些 id）。
+ *   ④ 有人没准备 → 409 `NOT_ALL_READY`（`waitingOn` = 还没点准备的那些 id）；
+ *   ⑤（只有 duel 房）有人没有合法卡组 → 400 `BAD_DECK` + `reason` + `playerId`。
  * 最后那条原子更新把「还在等」「人数够」「全员 ready」一起写进条件 ——
  * 否则两个人同时点开局、或者点开局的同时有人取消了准备，会出现「少一个人也开了」。
+ *
+ * ★ 第 ⑤ 步是**再判一次**：排队 / 进房那一刻已经判过（坏卡组进不了房），这里再问一遍，
+ *   是为了兜住「卡组是落库的、可能被改 / 或者是老数据」这一条路 —— 开局之后再发现卡组不合法，
+ *   这一局就已经打了。判据只有 config/gameDuel.checkStoredDeck 一处。
  */
 async function startRoom({ userId, code: rawCode, now = Date.now() }) {
   const room = await loadRoom(rawCode, now);
@@ -586,6 +736,20 @@ async function startRoom({ userId, code: rawCode, now = Date.now() }) {
   }
   const waitingOn = room.members.filter((m) => !m.ready).map((m) => String(m.userId));
   if (waitingOn.length) return fail("NOT_ALL_READY", 409, "some players are not ready", { waitingOn });
+  // ⑤ duel 房：全员必须有合法卡组（见函数头 ★）
+  if (config.rulesOf(room) === "duel") {
+    for (const member of room.members) {
+      const check = gameDuel.checkStoredDeck(member.deck);
+      if (!check.ok) {
+        return fail("BAD_DECK", 400, `a player's deck is not valid (${check.reason})`, {
+          reason: check.reason,
+          playerId: String(member.userId),
+          ...(check.need !== undefined ? { need: check.need } : {}),
+          ...(check.actual !== undefined ? { actual: check.actual } : {}),
+        });
+      }
+    }
+  }
   const updated = await GameRoom.findOneAndUpdate(
     {
       _id: room._id,
@@ -883,7 +1047,11 @@ async function poolsOf(now) {
   ]);
   const counts = new Map(rows.map((r) => [r._id, r.n]));
   const pools = {};
+  // ★ 按**此刻列出来的**队列模式报（duel 急停时 duel4/duel8 不出现在 pools 里，见 config.enabledModes）：
+  //   App 照 pools 摆大厅那几行「约 N 秒」，列出来就会摆出一个点了 503 的池子。
+  const modes = config.enabledModes();
   for (const mode of config.QUEUE_MODES) {
+    if (!modes.includes(mode)) continue;
     pools[mode] = { queued: counts.get(mode) || 0, need: config.seatsFor(mode), etaSec: etaOf(counts.get(mode) || 0, config.seatsFor(mode)) };
   }
   return pools;
@@ -992,13 +1160,16 @@ async function tryMatch(mode, now) {
     claimed.sort((a, b) => new Date(a.enqueuedAt) - new Date(b.enqueuedAt));
     const room = await createRoomDoc({
       mode,
+      rules: config.rulesOfMode(mode),
       seats: need,
       hostId: claimed[0].userId,
       status: "waiting",
       origin: "match",
       // ★ 撮合出来的人**建成即 ready**（见 models/GameRoom 的 ready 注释）：
       //   点「匹配」本身就是「我要玩」，再要一次准备只会让整桌卡在「有人没点」。
-      members: claimed.map((r) => ({ userId: r.userId, ready: true, joinedAt: atOf(now) })),
+      // ★ duel 的卡组跟着队列行搬进成员（2026-11-29）：撮合是在别人的请求里发生的，
+      //   队列行是这一局唯一的卡组来源（进队那一刻已经校验过、并且只留元数据）。
+      members: claimed.map((r) => ({ userId: r.userId, ready: true, deck: r.deck || null, joinedAt: atOf(now) })),
       lastSeenAt: atOf(now),
     });
     await GameQueue.updateMany(
@@ -1020,18 +1191,30 @@ async function tryMatch(mode, now) {
 /**
  * POST /api/game/queue —— 进队 / 续队（**也是撮合的那一拍**）。
  *
- * `{ mode: "match4"|"match8" }`
+ * `{ mode: "match4"|"match8"|"duel4"|"duel8", deck? }`
  * · 已经在 waiting：续队只刷心跳（`lastSeenAt`），**不动 `enqueuedAt`**（谁续得勤谁吃亏是不行的）；
  * · 已经在 matched 且房间还活着：照回 matched + 房号（客户端重试 / 换页面都能拿到）；
  * · matched 但房间没了（过期 / 被删）：把这一行清掉、重新排队；
  * · 换模式：409 `QUEUE_MODE_CONFLICT`（先 `DELETE /api/game/queue`，不替你静默丢掉位置）；
  * · 已经在某间房里：409 `ALREADY_IN_ROOM`。
+ *
+ * ★ `deck`（创意对对碰，2026-11-29）：`duel4` / `duel8` **必填**（坏卡组 400 `BAD_DECK` + 原因码；
+ *   撮合出来的成员身上就带这一份），经典模式可以不传（传了也校验）。
+ *   排队中（还没撮合）换一套卡组 = 覆盖这一行上的那一份；一旦 matched，卡组就在房间成员上冻住了。
+ * ★ `GAME_DUEL=off` 时 duel 模式 503 `GAME_DUEL_OFF`：急停只停"新开一局"。
  */
-async function enqueue({ userId, mode, now = Date.now() }) {
+async function enqueue({ userId, mode, deck, now = Date.now() }) {
   const m = String(mode ?? "").trim();
   if (!config.isQueueMode(m)) {
     return fail("BAD_MODE", 400, `mode must be one of ${config.QUEUE_MODES.join(" / ")}`, { modes: config.QUEUE_MODES.slice() });
   }
+  if (config.isDuelMode(m) && !gameDuel.enabled()) {
+    return fail("GAME_DUEL_OFF", 503, "duel is temporarily off on this server", { modes: config.enabledModes() });
+  }
+  // ★ 经典模式忽略 `deck`（客户端可能顺手把手上那套卡组塞进每一发请求 —— 见 createRoom 的 ★）
+  const duelMode = config.isDuelMode(m);
+  const deckInput = duelMode ? deckInputOf(deck, { required: true }) : { ok: true, deck: null };
+  if (!deckInput.ok) return deckInput;
   await sweepExpired({ now });
   const active = await findActiveRoomOf(userId, now);
   if (active) {
@@ -1049,7 +1232,14 @@ async function enqueue({ userId, mode, now = Date.now() }) {
   }
   if (!row) {
     try {
-      row = await GameQueue.create({ userId, mode: m, status: "waiting", enqueuedAt: atOf(now), lastSeenAt: atOf(now) });
+      row = await GameQueue.create({
+        userId,
+        mode: m,
+        deck: deckInput.deck || null,
+        status: "waiting",
+        enqueuedAt: atOf(now),
+        lastSeenAt: atOf(now),
+      });
     } catch (err) {
       // 并发进队：唯一索引挡住了第二行 → 读回同一行，当成续队
       if (err?.code !== 11000) throw err;
@@ -1059,6 +1249,8 @@ async function enqueue({ userId, mode, now = Date.now() }) {
     }
   }
   row.lastSeenAt = atOf(now);
+  // 还在等的时候换卡组 = 覆盖（还没开局，这一份就是最新的）；没带就保留原来那一份
+  if (deckInput.deck) row.deck = deckInput.deck;
   await row.save();
   const room = await tryMatch(m, now);
   if (room) {
@@ -1113,6 +1305,11 @@ module.exports = {
   // 快照 / 清理（路由与测试用）
   snapshotOf,
   sweepExpired,
+  // 卡组（创意对对碰，2026-11-29）：`deckInputOf` 是请求体的唯一解析入口（回合引擎交片用不到，
+  // 它读成员上那份已校验的）；`deckViewOf` 是房间快照与回合快照共用的对外形状。
+  deckInputOf,
+  deckViewOf,
+  sameDeck,
   // 判据（测试与回合引擎用；**别再实现一遍**）
   hostIdOf,
   visibilityOf,

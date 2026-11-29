@@ -17,9 +17,9 @@
  * | `setPhase`     | 房主推进 `screening` / `voting`（`screening` 要全员已交片） |
  * | `likeEntry`    | 点赞（只在 `screening`；一人一条一次；不能给自己；**幂等**） |
  * | `voteEntry`    | 投票（只在 `voting`；不能给自己；`null` = 弃权；一人一次，**幂等**） |
- * | `settle`       | 两个榜 + 综合名次 + 扣血 + 淘汰 + 胜者 + **每段段分账本 `phaseScores`**（房主，或全员已投票时任何成员） |
- * | `getRoundEvent` / `chooseRoundEvent` | 第 2/4/6 回合结算后的三选一（服务端出题、跨端一致；只有 hp 由服务端落） |
- * | `nextRound`    | 回合 +1、回到 `creating`（**仅房主**；保留历史；只剩胜者名额时把房间落成 `over` + `GAME_OVER`） |
+ * | `settle`       | 两个榜 + 综合名次 + 扣血 + 淘汰 + 胜者 + **每段段分账本 `phaseScores`**（房主，或全员已投票时任何成员）。★ duel 房只到综合名次：不扣血 / 不淘汰 / 不回 `damage|hp|eliminated` |
+ * | `getRoundEvent` / `chooseRoundEvent` | 第 2/4/6 回合结算后的三选一（服务端出题、跨端一致；只有 hp 由服务端落）。★ duel 房没有事件（`NO_EVENT`） |
+ * | `nextRound`    | 回合 +1、回到 `creating`（**仅房主**；保留历史；只剩胜者名额时把房间落成 `over` + `GAME_OVER`）。★ duel 房按**段数上限 6** 结束，胜者 = 累计段分最高的人 |
  *
  * ══ ★★ 数据放在房间文档的 `rounds[]`（models/GameRoom 文件头有完整取舍） ════════════════
  *   一桌最多 8 人、一回合最多 8 条作品，文档远小于 16MB；而点赞 / 投票的「一人一次」要**原子判定**，
@@ -56,6 +56,8 @@ const config = require("../config/gameRound");
 const scoring = require("../config/gameScoring");
 // 回合间事件（第 2/4/6 回合结算后的三选一）：事件表 / 确定性抽选 / GAME_EVENTS_API 开关都在这里
 const eventConfig = require("../config/gameEvent");
+// 创意对对碰（2026-11-29）：6 段上限 / 累计榜与胜者 / 卡组落库形状。规则表只在那边一份
+const gameDuel = require("../config/gameDuel");
 
 const { sameId } = gameRoom;
 
@@ -138,10 +140,18 @@ function countsOf(items) {
 
 /**
  * 这局结束了没有 + 胜者是谁（**唯一判据**，settle 与 next 都问它）。
- * ★ 4/8 人局剩 ≤2 人结束、2 人局剩 1 人结束 —— 理由见 config/gameRound.winnerTargetOf。
+ * ★ 经典：4/8 人局剩 ≤2 人结束、2 人局剩 1 人结束 —— 理由见 config/gameRound.winnerTargetOf。
+ * ★ 创意对对碰（`room.rules === "duel"`，2026-11-29）：**6 段打满**就结束（不扣血、不淘汰），
+ *   胜者 = 累计段分最高的那些人（同分并列都算，见 config/gameDuel.winnersOf）。分派放在这里，
+ *   因为「这局结束了没有」只有这一个答案：settle 判它没法结束、next 判 GAME_OVER、事件判能不能弹。
  * ★ 0 人存活（同归于尽）= 结束了但胜者为空；调用方（next）回 `GAME_OVER` + `winners: []`。
  */
 function gameOverOf(room) {
+  if (roomConfig.rulesOf(room) === "duel") {
+    const settled = (room?.rounds || []).filter((round) => round?.settlement).length;
+    if (settled < gameDuel.SEGMENTS) return { over: false, winners: [] };
+    return { over: true, winners: duelWinnersOf(room) };
+  }
   const alive = aliveMembersOf(room);
   const target = config.winnerTargetOf(room?.members?.length);
   if (alive.length > target) return { over: false, winners: [] };
@@ -150,6 +160,16 @@ function gameOverOf(room) {
     .sort((a, b) => hpOf(b) - hpOf(a) || String(a.userId).localeCompare(String(b.userId)))
     .map((member) => String(member.userId));
   return { over: true, winners };
+}
+
+/**
+ * duel 的胜者：累计段分最高的人（同分并列）。
+ * ★ 成员表一起传进去：没交过片的人也得在榜上（0 分），否则「全员 0 分」时会算出一个空榜 ——
+ *   而 6 段都结算过就一定有人有分，空榜只可能来自坏数据，不该被当成「平局」静默掉。
+ */
+function duelWinnersOf(room) {
+  const ids = (room?.members || []).map((member) => String(member.userId));
+  return gameDuel.winnersOf(phaseScoresOf(room?.rounds || []), ids);
 }
 
 async function namesOf(ids) {
@@ -174,9 +194,30 @@ async function snapshotOf(room, round, { viewerId = null } = {}) {
   const votes = round?.votes || [];
   const likeCounts = countsOf(likes);
   const voteCounts = countsOf(votes);
+  const rules = roomConfig.rulesOf(room);
+  const duel = rules === "duel";
+  const viewer = viewerId ? memberOf(room, viewerId) : null;
   return {
     round: round?.round ?? null,
     phase: round?.phase ?? null,
+    /**
+     * 按哪套规则打（2026-11-29）：`classic` / `duel`。
+     * ★ 回合快照也给一份：重连的客户端可能直接落在回合屏（不经过房间快照），
+     *   它得知道这一局是 6 段的对对碰还是经典，否则 HUD 会按经典画金币 / 血量。
+     */
+    rules,
+    /** duel：一局最多几段（6）；经典：null */
+    maxRounds: duel ? gameDuel.SEGMENTS : null,
+    /** duel：每段一段片的固定时长（秒）；经典：null */
+    segmentSeconds: duel ? scoring.SEGMENT_SECONDS : null,
+    /**
+     * 断线重连的「重发这一段手牌」靠它（2026-11-29）：**我自己**这一局用的卡组。
+     * ★ 服务端不抽牌（卡是本机事实）：App 用 `roomCode + playerId + round` 当随机种子
+     *   + 这份卡组，就能把**同一段**的 5 张手牌原样重发出来；卡组一旦在房间里冻住，
+     *   重连前后一定是同一副牌（见 services/gameRoom.setReady 的 ★）。
+     * ★ 只有看的人是成员时才有值（观众 / 路人读不到别人的卡组）；经典局恒 null。
+     */
+    deck: duel && viewer ? gameRoom.deckViewOf(viewer.deck) : null,
     entries: entries.map((entry) => {
       const key = String(entry.userId);
       return {
@@ -238,11 +279,14 @@ function phaseScoresOf(rounds = []) {
  * `names` 可选：历史回合一次读多份榜单时由调用方先查好（否则每个回合都要再查一次 User）。
  * `phaseScores` 可选：**到这一回合为止**的段分账本（由调用方用 `phaseScoresOf` 算好递进来；
  * 形状 = App `PhaseScore[]`，让 App 联机时不用自己重算段分）。
+ * `rules` 可选（2026-11-29）：`"duel"` 的榜**没有** `damage` / `hp` / `eliminated` 三格
+ *   —— 对对碰不扣血、不淘汰，回 `damage: 0` / `eliminated: false` 等于凭空造出一套玩法。
  */
-async function settlementOf(settlement, names = null, phaseScores = []) {
+async function settlementOf(settlement, names = null, phaseScores = [], rules = "classic") {
   if (!settlement) return null;
   const ranking = settlement.ranking || [];
   const nameMap = names || (await namesOf(ranking.map((row) => row.userId)));
+  const duel = rules === "duel";
   return {
     ranking: ranking.map((row) => ({
       userId: String(row.userId),
@@ -255,9 +299,7 @@ async function settlementOf(settlement, names = null, phaseScores = []) {
       likeRank: row.likeRank,
       voteRank: row.voteRank,
       composite: row.composite,
-      damage: row.damage,
-      hp: row.hp,
-      eliminated: Boolean(row.eliminated),
+      ...(duel ? {} : { damage: row.damage, hp: row.hp, eliminated: Boolean(row.eliminated) }),
     })),
     ...(settlement.winners?.length ? { winners: settlement.winners.map((id) => String(id)) } : {}),
     phaseScores,
@@ -599,6 +641,8 @@ async function getHistory({ userId, code, now = Date.now() }) {
   if (member) await gameRoom.touch(room, now);
 
   const seatIndex = seatIndexOf(room);
+  const rules = roomConfig.rulesOf(room);
+  const duel = rules === "duel";
   const rounds = (room.rounds || []).slice().sort((a, b) => (Number(a.round) || 0) - (Number(b.round) || 0));
 
   // 名字一次查全（投稿的人 + 结算榜上的人 + 现在的成员）：一局最多 8 × 8 条，别逐回合查 User 表
@@ -634,7 +678,7 @@ async function getHistory({ userId, code, now = Date.now() }) {
     if (settled) {
       roundsPlayed += 1;
       settledRounds.push(round);
-      settlement = await settlementOf(round.settlement, names, phaseScoresOf(settledRounds));
+      settlement = await settlementOf(round.settlement, names, phaseScoresOf(settledRounds), rules);
       (round.settlement.ranking || []).forEach((row, index) => {
         const key = String(row.userId);
         if (index === 0) wins.set(key, (wins.get(key) || 0) + 1);
@@ -676,6 +720,12 @@ async function getHistory({ userId, code, now = Date.now() }) {
     room: {
       code: room.code,
       state: gameRoom.stateOf(room),
+      /**
+       * 按哪套规则打（2026-11-29）：`classic` / `duel` + duel 的段数上限。
+       * ★ 回放屏要用它决定摆不摆 HP / 淘汰那一栏（duel 的历史里根本没有那两样）。
+       */
+      rules,
+      maxRounds: duel ? gameDuel.SEGMENTS : null,
       // 与房间快照同一套：没结束 winners / finishedAt 是 null；结束时空数组 = 平局
       winners: over ? (room.winners || []).map((id) => String(id)) : null,
       finishedAt: over ? gameRoom.isoOf(room.finishedAt) : null,
@@ -689,7 +739,10 @@ async function getHistory({ userId, code, now = Date.now() }) {
         return {
           userId: key,
           name: names.get(key) || null,
-          hp: hpOf(member),
+          // duel 没有 HP（快照报 null，历史也报 null —— 不编一个 100 让界面画血条）
+          hp: duel ? null : hpOf(member),
+          /** duel 的"这一段用的卡组"（历史里每人一行；经典房恒 null） */
+          deck: gameRoom.deckViewOf(member.deck),
           wins: wins.get(key) || 0,
           likesTotal: likesTotal.get(key) || 0,
           votesTotal: votesTotal.get(key) || 0,
@@ -935,6 +988,10 @@ function competitionRank(counts, index) {
  * ★ 结算榜每行多两个计分输入 `roles` / `items`（这一段该玩家的人物卡 / 道具卡数，交片时存的），
  *   并同时下发 `settlement.phaseScores`：**到这一回合为止**每段一条的段分账本（App `PhaseScore` 形状，
  *   段分与五项分项都由 `config/gameScoring` 算好，App 联机时不用自己重算）。老房间没有这两个数 → 0。
+ * ★ 创意对对碰（`rules: "duel"`，2026-11-29）：**不扣血、不淘汰**，榜上只有两个计数 + 两个榜名次 +
+ *   综合名次（没有 `damage` / `hp` / `eliminated`），`members[].hp` 一格都不写；
+ *   `winners` 也不在这里出（一局的胜者 = 6 段累计，等 next 的 `GAME_OVER`）。
+ *   段分公式、`phaseScores` 的形状与经典**完全同一份**（两条路只是"扣不扣血"的差别）。
  */
 async function settle({ userId, code, now = Date.now() }) {
   const room = await gameRoom.loadRoom(code, now);
@@ -951,7 +1008,7 @@ async function settle({ userId, code, now = Date.now() }) {
       ok: true,
       round: round.round,
       phase: "settled",
-      settlement: await settlementOf(round.settlement, null, phaseScoresOf(room.rounds)),
+      settlement: await settlementOf(round.settlement, null, phaseScoresOf(room.rounds), roomConfig.rulesOf(room)),
     };
   }
   if (round.phase !== "voting") {
@@ -1006,12 +1063,9 @@ async function settle({ userId, code, now = Date.now() }) {
       a.userId.localeCompare(b.userId),
   );
   const memberByUserId = new Map(alive.map((member) => [String(member.userId), member]));
+  const duel = roomConfig.rulesOf(room) === "duel";
   const ranking = rows.map((row, index) => {
-    const rankFromLast = playerCount - 1 - index;
-    const damage = config.damageForRank(playerCount, rankFromLast);
-    const hpBefore = hpOf(memberByUserId.get(row.userId));
-    const hp = Math.max(0, hpBefore - damage);
-    return {
+    const base = {
       userId: oidOf(row.userId),
       likes: row.likes,
       votes: row.votes,
@@ -1021,36 +1075,52 @@ async function settle({ userId, code, now = Date.now() }) {
       likeRank: row.likeRank,
       voteRank: row.voteRank,
       composite: row.composite,
-      damage,
-      hp,
-      eliminated: hp === 0,
     };
+    /**
+     * ★ 创意对对碰（2026-11-29）：**只到综合名次为止**，不写 damage / hp / eliminated。
+     *   那三格是经典规则（扣血 → 淘汰 → 剩到胜者名额）；duel 没有 HP，硬写 0/false 会让
+     *   复盘屏画出一行"这一期伤害 0"，而这一局从来没有伤害这个概念。
+     */
+    if (duel) return base;
+    const rankFromLast = playerCount - 1 - index;
+    const damage = config.damageForRank(playerCount, rankFromLast);
+    const hpBefore = hpOf(memberByUserId.get(row.userId));
+    const hp = Math.max(0, hpBefore - damage);
+    return { ...base, damage, hp, eliminated: hp === 0 };
   });
-  const winners = (() => {
-    const survivors = ranking.filter((row) => !row.eliminated);
-    // 胜者名额按**开局人数**算（2 人局 1 名、4/8 人局 2 名；见 config.winnerTargetOf）。
-    // ★ 顺序与 gameOverOf 一致（血多的在前，同血按 userId）：settle 回的 winners 与下一次 next
-    //   的 GAME_OVER.winners 必须是同一串，否则客户端列表会在两屏之间悄悄换顺序。
-    survivors.sort((a, b) => b.hp - a.hp || String(a.userId).localeCompare(String(b.userId)));
-    return survivors.length > 0 && survivors.length <= config.winnerTargetOf(room.members.length)
-      ? survivors.map((row) => row.userId)
-      : [];
-  })();
+  const winners = duel
+    ? // duel 的胜者不在这里出：一局的胜者 = 6 段累计分最高的人，等第 6 段结算后由 next 的
+      // GAME_OVER 回（同一个判据 gameOverOf / duelWinnersOf，不在结算里另算一份）
+      []
+    : (() => {
+        const survivors = ranking.filter((row) => !row.eliminated);
+        // 胜者名额按**开局人数**算（2 人局 1 名、4/8 人局 2 名；见 config.winnerTargetOf）。
+        // ★ 顺序与 gameOverOf 一致（血多的在前，同血按 userId）：settle 回的 winners 与下一次 next
+        //   的 GAME_OVER.winners 必须是同一串，否则客户端列表会在两屏之间悄悄换顺序。
+        survivors.sort((a, b) => b.hp - a.hp || String(a.userId).localeCompare(String(b.userId)));
+        return survivors.length > 0 && survivors.length <= config.winnerTargetOf(room.members.length)
+          ? survivors.map((row) => row.userId)
+          : [];
+      })();
   const at = atOf(now);
   const settlementDoc = { ranking, winners, settledAt: at };
 
   // ★ 先写**绝对值**的 hp（不是 $inc）：两个结算请求撞在一起时，谁写都是同一个结果；
   //   再抢占 `voting → settled` 那一下作为「只结算一次」的闸。顺序反过来（先抢后写）也能跑，
   //   但抢到之后进程崩在写血之前，房间会停在「已结算但血没扣」—— 这里选择「血先落、标记后落」。
-  await GameRoom.bulkWrite(
-    ranking.map((row) => ({
-      updateOne: {
-        filter: { _id: room._id, "members.userId": row.userId },
-        update: { $set: { "members.$.hp": row.hp } },
-      },
-    })),
-    { ordered: false },
-  );
+  // ★ 创意对对碰跳过这一步（2026-11-29）：没有 HP 要写（见上面 ranking 的 ★）。照写一次就是把
+  //   `members[].hp` 从 100 写成 0 —— 快照里 duel 报 `hp: null` 看不出来，但库里已经是一份假血。
+  if (!duel) {
+    await GameRoom.bulkWrite(
+      ranking.map((row) => ({
+        updateOne: {
+          filter: { _id: room._id, "members.userId": row.userId },
+          update: { $set: { "members.$.hp": row.hp } },
+        },
+      })),
+      { ordered: false },
+    );
+  }
   const updated = await GameRoom.findOneAndUpdate(
     { _id: room._id, rounds: { $elemMatch: { round: round.round, phase: "voting" } } },
     {
@@ -1073,7 +1143,12 @@ async function settle({ userId, code, now = Date.now() }) {
         ok: true,
         round: freshRound.round,
         phase: "settled",
-        settlement: await settlementOf(freshRound.settlement, null, phaseScoresOf(fresh.rounds)),
+        settlement: await settlementOf(
+          freshRound.settlement,
+          null,
+          phaseScoresOf(fresh.rounds),
+          roomConfig.rulesOf(fresh),
+        ),
       };
     }
     return fail("SETTLE_CONFLICT", 409, "the round changed concurrently, please refresh");
@@ -1082,7 +1157,7 @@ async function settle({ userId, code, now = Date.now() }) {
     ok: true,
     round: round.round,
     phase: "settled",
-    settlement: await settlementOf(settlementDoc, null, phaseScoresOf(updated.rounds)),
+    settlement: await settlementOf(settlementDoc, null, phaseScoresOf(updated.rounds), roomConfig.rulesOf(updated)),
   };
 }
 
@@ -1092,6 +1167,8 @@ async function settle({ userId, code, now = Date.now() }) {
  * 回合 +1、`phase: "creating"`；上一回合的 entries / likes / votes / settlement **原样留着**（历史），
  * 新的这一回合三个数组从空开始（「清掉上一回合的 like/vote 状态」= 当前回合读的是新回合）。
  * 已到胜者名额（或全灭）→ 409 `GAME_OVER` + `winners`（数组，可能为空 = 平局）。
+ * ★ 创意对对碰（`rules: "duel"`）：结束判据是**第 6 段已结算**（`gameOverOf` 的 duel 分支），
+ *   胜者 = 累计段分最高的那些人；第 6 段之后的第一次 next 就把房间落成 over + `GAME_OVER`。
  * 错误：403 `NOT_HOST` / 409 `NOT_IN_ROOM` / 404 `ROUND_NOT_FOUND` / 409 `ROUND_NOT_SETTLED` / 409 `GAME_OVER`。
  */
 async function nextRound({ userId, code, now = Date.now() }) {
@@ -1221,6 +1298,22 @@ function eventPayloadOf(room, round, event, viewerId) {
 async function eventContextOf({ code, userId, now, forWrite = false }) {
   const room = await gameRoom.loadRoom(code, now);
   if (!room) return { error: fail("ROOM_NOT_FOUND", 404, "no room with this code (wrong code, or it has expired)") };
+  /**
+   * ★ 创意对对碰**跳过整个事件回合**（2026-11-29，规则见 app 仓 docs/duel-mode.md §9.8）。
+   *   duel 没有金币 / 商店，事件那三选一全是"花钱换效果"与"回血" —— 没有可换的东西，
+   *   回了血也没有血量那一条，所以这一整条路对 duel 房关掉。
+   * ★ 为什么排在最前面（连成员身份都不判）：这不是"你没资格看"，是**这一局没有这个玩法**。
+   *   排在成员判定之后会让一个不是在房里的人先拿到 NOT_IN_ROOM —— 一句话把「房不对」
+   *   说成「人不对」，排查时方向就错了。
+   */
+  if (roomConfig.rulesOf(room) === "duel") {
+    return {
+      error: fail("NO_EVENT", 404, "duel rooms have no events (the whole event phase is skipped)", {
+        reason: "duel",
+        eventRounds: [],
+      }),
+    };
+  }
   if (forWrite) {
     const spectatorDenied = gameRoom.spectatorWriteDenial(room, userId);
     if (spectatorDenied) return { error: spectatorDenied };

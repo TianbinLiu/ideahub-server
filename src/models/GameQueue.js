@@ -27,6 +27,8 @@
 //   否则撮合出来的房里有个人永远不会来，另外三个人干等到房间过期。
 const mongoose = require("mongoose");
 const { QUEUE_MODES } = require("../config/gameRoom");
+// 卡组元数据的**同一份**子文档（duel）：与房间成员的 `members[].deck` 共用，别在两边各写一遍
+const { gameDeckSchema } = require("./gameDeckSchema");
 
 const gameQueueSchema = new mongoose.Schema(
   {
@@ -34,6 +36,12 @@ const gameQueueSchema = new mongoose.Schema(
     userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
     /** 只收能匹配的模式（custom 不排队） */
     mode: { type: String, required: true, enum: QUEUE_MODES },
+    /**
+     * 进队时带上来的卡组（duel 模式必填，经典模式可空 = 没带；撮合时原样搬到 members[].deck）。
+     * ★ 为什么卡组要跟着队列行存：撮合是**在别人的请求里**发生的 —— 不存，建房时就知道不了
+     *   这四个人各自选了哪套卡组（`members[].deck` 只能空着），而开局那一闸要求人人有卡组。
+     */
+    deck: { type: gameDeckSchema, default: null },
     /** `waiting` → `matched`（撮合成功，带着房号等本人来读）。没有 `cancelled`：离队就是删行 */
     status: { type: String, required: true, enum: ["waiting", "matched"], default: "waiting" },
     /** 排队那一刻（公平性用的排序键；续队不动它） */

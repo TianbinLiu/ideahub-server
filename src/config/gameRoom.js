@@ -14,17 +14,32 @@
 //   改数要过代码评审）。进了环境变量的只有「过期多少分钟」这一类**运维旋钮** ——
 //   它们的默认值是缺省即可用的，调它们不会改变玩法。
 
-/** 对局模式。`match4` / `match8` 是排队撮合出来的，`custom` 是房主建房 + 把 6 位房号给朋友 */
-const MODES = Object.freeze(["match4", "match8", "custom"]);
+/**
+ * 对局模式。
+ * · `match4` / `match8`：经典对局，排队撮合出来的（4 / 8 人）；
+ * · `duel4` / `duel8`：**创意对对碰**（2026-11-29），排队撮合，规则表在 config/gameDuel；
+ * · `custom`：房主建房 + 把 6 位房号给朋友。
+ * ★★ duel **不能与经典共用一个池子**（不能拿 `match4` 代跑）：老客户端在 match4 池里排队，
+ *   撮合到 duel 房会按经典规则进局（有金币 / 商店 / 事件、扣血淘汰），屏幕上就是一个错规则的局 ——
+ *   而且**一句报错都没有**。所以模式是分开的两种，App 按能力位 `gameDuel` 决定摆哪个入口。
+ */
+const MODES = Object.freeze(["match4", "match8", "duel4", "duel8", "custom"]);
 /** 能进匹配队列的模式（自定义房间不排队：它靠房号邀请） */
-const QUEUE_MODES = Object.freeze(["match4", "match8"]);
+const QUEUE_MODES = Object.freeze(["match4", "match8", "duel4", "duel8"]);
+
+/**
+ * 对对碰的模式（**唯一判据**：房间的 `rules` 由它推导，见 rulesOfMode）。
+ * ★ 只认排队那两个：自定义房间今天只有经典规则（对战卡的卡组预选 / 开局校验都挂在排队这条路上，
+ *   自定义房没有卡组，开不了 duel）。
+ */
+const DUEL_MODES = Object.freeze(["duel4", "duel8"]);
 
 /**
  * 两种匹配模式各自的座位数 —— **唯一实现**。
  * ★ 匹配成功时 `seats` 与「要凑够几个人」是同一个数（4 人匹配 = 4 座 4 人），
  *   所以两边都问它：撮合那边问 `seatsFor`，开局校验问 `requiredPlayersOf`（它对 custom 另给 2）。
  */
-const MATCH_SEATS = Object.freeze({ match4: 4, match8: 8 });
+const MATCH_SEATS = Object.freeze({ match4: 4, match8: 8, duel4: 4, duel8: 8 });
 
 /** 自定义房间的座位范围（房主自己选 2~8） */
 const MIN_CUSTOM_SEATS = 2;
@@ -182,6 +197,43 @@ function isQueueMode(mode) {
   return QUEUE_MODES.includes(mode);
 }
 
+/** 这是不是对对的模式（duel4 / duel8） */
+function isDuelMode(mode) {
+  return DUEL_MODES.includes(mode);
+}
+
+/**
+ * 模式 → 玩法规则（`"classic"` / `"duel"`）：建房那一刻钉在房间上（`models/GameRoom` 的 `rules`）。
+ * ★ 规则与模式**不是一回事**：模式回答「怎么凑齐这一桌」（4 人 / 8 人 / 房号），
+ *   规则回答「按哪套玩法打」（经典 / 对对碰）。今天双射（duel4/duel8 → duel），
+ *   但落库是把规则**存成字段**：哪天自定义房也能开对对碰，改的是这一处，不是所有读 `mode` 的代码。
+ */
+function rulesOfMode(mode) {
+  return isDuelMode(mode) ? "duel" : "classic";
+}
+
+/**
+ * 一间房按哪套规则打（**唯一判据**，回合引擎 / 快照 / 结算都问它）。
+ * ★ 老房间（这一版之前建的）没有 `rules` 这一格：按模式现推（全是 classic），不写迁移 ——
+ *   房间最多活 2 小时，老文档自然过期完。
+ */
+function rulesOf(room) {
+  const stored = room?.rules;
+  if (stored === "duel" || stored === "classic") return stored;
+  return rulesOfMode(room?.mode);
+}
+
+/**
+ * 这台服务器**此刻**列出来的模式（`/api/ark/health` 的 `gameRoomModes`）。
+ * ★ `GAME_DUEL=off` 时 duel4 / duel8 不列：App 照这个数组摆键，列出来就会摆出一个点了 503 的入口。
+ *   已经在打的 duel 局不受影响（读 / 交片 / 结算照旧）。
+ */
+function enabledModes() {
+  // 延迟 require：gameDuel 只依赖环境变量，不会绕回来 require 本文件（没有环）
+  const gameDuel = require("./gameDuel");
+  return MODES.filter((mode) => !isDuelMode(mode) || gameDuel.enabled());
+}
+
 /** 匹配模式的座位数（= 要凑够的人数）；custom 不在这里回答，返回 null */
 function seatsFor(mode) {
   return MATCH_SEATS[mode] ?? null;
@@ -189,18 +241,17 @@ function seatsFor(mode) {
 
 /**
  * 这间房**开局**要几个人 —— 三处（建房校验 / 开局校验 / 快照里的 `requiredPlayers`）共用这一个答案。
- * match4 → 4、match8 → 8、custom → 2（不看房主选了几座，见 MIN_PLAYERS_TO_START 的 ★）。
+ * match4 → 4、match8 → 8、duel4 → 4、duel8 → 8、custom → 2（不看房主选了几座，见 MIN_PLAYERS_TO_START 的 ★）。
  */
 function requiredPlayersOf(room) {
-  const mode = room?.mode;
-  if (mode === "match4" || mode === "match8") return MATCH_SEATS[mode];
-  return MIN_PLAYERS_TO_START;
+  const seats = MATCH_SEATS[room?.mode];
+  return seats ?? MIN_PLAYERS_TO_START;
 }
 
 /** 这间房能坐几个人（custom 是房主选的，匹配模式恒等于座位数） */
 function capacityOf(room) {
-  const mode = room?.mode;
-  if (mode === "match4" || mode === "match8") return MATCH_SEATS[mode];
+  const seats = MATCH_SEATS[room?.mode];
+  if (seats) return seats;
   return Number(room?.seats) || MIN_CUSTOM_SEATS;
 }
 
@@ -249,6 +300,7 @@ function streamMaxLifetimeMs() {
 module.exports = {
   MODES,
   QUEUE_MODES,
+  DUEL_MODES,
   MATCH_SEATS,
   MIN_CUSTOM_SEATS,
   MAX_SEATS,
@@ -272,6 +324,10 @@ module.exports = {
   spectatorsEnabled,
   isMode,
   isQueueMode,
+  isDuelMode,
+  rulesOfMode,
+  rulesOf,
+  enabledModes,
   seatsFor,
   requiredPlayersOf,
   capacityOf,

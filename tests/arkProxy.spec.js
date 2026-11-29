@@ -1255,10 +1255,14 @@ describe("健康端点", () => {
       // gameTicketUnlocksMedia：带券的那一发越过 minimaxV2FreeTextOnly（H3 上带图，工坊对局要挂卡出片）
       gameTicketUnlocksMedia: true,
       // 工坊对局的房间与匹配（2026-11-23，tests/gameRoom.spec.js）：App 见不到 gameRooms:true 就不摆大厅入口；
-      // 另两位是这台服务器认哪几种模式 / 自定义房间最多几座（App 只照服务端下发的摆，不在本机写死）
+      // 另两位是这台服务器认哪几种模式 / 自定义房间最多几座（App 只照服务端下发的摆，不在本机写死）。
+      // ★ 2026-11-29 起多了 duel4 / duel8（创意对对碰，tests/gameDuel.spec.js）
       gameRooms: true,
-      gameRoomModes: ["match4", "match8", "custom"],
+      gameRoomModes: ["match4", "match8", "duel4", "duel8", "custom"],
       gameRoomMaxSeats: 8,
+      // 创意对对碰（duel，2026-11-29，tests/gameDuel.spec.js）：App 见不到 gameDuel:true 就藏
+      // 「创意对对碰」入口 / 显示「AI 对战」（老服务端没有这一位 = 别先摆出来再吃一个 400 BAD_MODE）
+      gameDuel: true,
       // SSE 推送（2026-11-23，tests/gameRoomStream.spec.js）：App 见不到 gameRoomStream:true 就只轮询。
       // ★ 跨实例（2026-11-24）：gameRoomStreamShared 是「这一刻 Redis pub/sub 通不通」。
       //   本套用例不配 REDIS_URL（CI 也没有），所以正常是 false；用 any(Boolean) 是为了不把

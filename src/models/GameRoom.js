@@ -44,17 +44,30 @@
 //     「全员交片 / 全员点赞 / 全员投票」（那几处只数 members）；进出各一个端点（观战 / 观战离开），
 //     玩家 leave 不动观众席。上限 20 在 config/gameRoom.MAX_SPECTATORS，原子条件防超卖。
 //   · 过期懒清理删的是整份文档，观众行跟着一起没 —— 没有第二处要级联。
+//
+// ══ 创意对对碰（duel，2026-11-29）：同一条房间文档，多两个字段 ═══════════════════════
+//   · `rules: "classic" | "duel"`：这一局按哪套规则打（建房那一刻由模式钉下）。★ 不另开一张表 /
+//     不另开一个房间类型：匹配、座位、准备、开局、回合历史、观战、推送**全都复用**，
+//     duel 的差别只在回合引擎那几处（不扣血 / 不淘汰 / 6 段 / 跳过事件）与多一份卡组。
+//   · `members[].deck`：卡组**元数据**（不含卡 id 清单，见下面 deckSchema 的 ★）。
+//     进房那一刻冻住（同一局里换卡组 = 换了一副牌，断线重连的手牌就重发不出来了）。
 const mongoose = require("mongoose");
 const { MODES, MIN_CUSTOM_SEATS, MAX_SEATS } = require("../config/gameRoom");
 const { START_HP } = require("../config/gameRound");
+// 卡组元数据的**同一份**子文档（duel）：房间成员与队列行共用，别在两边各写一遍
+const { gameDeckSchema } = require("./gameDeckSchema");
 
+/**
+ * 玩家的卡组元数据（创意对对碰）—— schema 在 `models/gameDeckSchema.js`（与队列行共用一份，
+ * 里面写着「只存元数据、不存卡 id 清单、进房冻住」这三条 ★）。
+ */
 /** 房间里的一个人。★ 只存 id：用户名 / 头像在**读**的时候现拼（见文件头「不存敏感信息」） */
 const memberSchema = new mongoose.Schema(
   {
     userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
     /**
-     * 准备好了没有。`match4` / `match8` 撮合出来的房**建成即 ready**：
-     * 点「4 人匹配」本身就已经是「我要开始玩」的明确表态，再要一次准备只会
+     * 准备好了没有。`match4` / `match8` / `duel4` / `duel8` 撮合出来的房**建成即 ready**：
+     * 点「匹配」本身就已经是「我要开始玩」的明确表态，再要一次准备只会
      * 让「有人没来得及点」把整桌卡在这里（没有超时踢人的机制）。
      */
     ready: { type: Boolean, default: false },
@@ -62,8 +75,15 @@ const memberSchema = new mongoose.Schema(
      * 血量（回合引擎，2026-11-23）。开局 100，每回合结算按名次扣；`0` = 淘汰（**不另存
      * eliminated 布尔**：两个字段同时存在就会出现「hp=0 但 eliminated=false」这种自相矛盾的行，
      * 判据只在 services/gameRound.service 的 hpOf 一处）。老房间没有这一位时按 START_HP 读。
+     * ★ 对对的局（room.rules = "duel"）**从不写这一位**：没有 HP、没有扣血、没有淘汰，
+     *   快照里报 `hp: null`（不是 100 —— 100 会让 HUD 画出一条永远不动的血条）。
      */
     hp: { type: Number, default: START_HP, min: 0 },
+    /**
+     * 这玩家这一局用的卡组（创意对对碰，2026-11-29）。缺省 null = 没报卡组
+     * （经典房间永远没有；duel 房开局前必须每人都有一份合法的，见 services/gameRoom.startRoom）。
+     */
+    deck: { type: gameDeckSchema, default: null },
     joinedAt: { type: Date, default: Date.now },
   },
   { _id: false },
@@ -174,9 +194,16 @@ const settlementRowSchema = new mongoose.Schema(
     likeRank: { type: Number, required: true },
     voteRank: { type: Number, required: true },
     composite: { type: Number, required: true },
-    damage: { type: Number, required: true },
-    hp: { type: Number, required: true },
-    eliminated: { type: Boolean, default: false },
+    /**
+     * 扣血 / 结算后的血量 / 淘汰（经典规则）。
+     * ★ 对对的局（room.rules = "duel"）**这三格没有**（不扣血、不淘汰）→ 不 required、缺省 null。
+     *   接口形状也不下发它们（gameRound.settlementOf 按规则过滤），App 那边 duel 的账本根本不认这三格。
+     * ★ 为什么不是"照写 0 / false"：duel 的账本里出现 `damage: 0` 就是第二处真相 ——
+     *   界面迟早会照着它画一条"0 伤害"的行，而这一局从来没有伤害这个概念。
+     */
+    damage: { type: Number, default: null },
+    hp: { type: Number, default: null },
+    eliminated: { type: Boolean, default: null },
   },
   { _id: false },
 );
@@ -246,6 +273,16 @@ const gameRoomSchema = new mongoose.Schema(
      */
     code: { type: String, required: true },
     mode: { type: String, required: true, enum: MODES },
+    /**
+     * 这一局按哪套规则打（2026-11-29，创意对对碰）：`classic` / `duel`。
+     * ★ 建房那一刻由模式钉下来（config/gameRoom.rulesOfMode）：`duel4` / `duel8` → duel，其余 classic。
+     *   老房间（这一版之前建的）没有这一格：读的时候按模式现推（`rulesOf`，全是 classic），不写迁移。
+     * ★ 为什么存成字段而不是处处看 mode：模式是「怎么凑齐这一桌」，规则是「按哪套玩法打」。
+     *   今天双射，但读规则的代码有十几处（回合引擎 / 结算 / 事件 / 快照），每处再写一遍
+     *   `mode.startsWith("duel")` 就是十几份会漂的判据 —— 其中漏掉的一处不会报错，
+     *   只会让 duel 房里多出一次扣血。
+     */
+    rules: { type: String, enum: ["classic", "duel"], default: "classic" },
     /** 能坐几个人（match4=4 / match8=8 / custom 房主选 2~8）。★ 与「开局要几个人」不是一回事，见 config */
     seats: { type: Number, required: true, min: MIN_CUSTOM_SEATS, max: MAX_SEATS },
     /** 房主。★ 只在「退房 / 踢人」时看它；判据是 service.hostIdOf（房主不在房里时自动落到最早进房的人） */
