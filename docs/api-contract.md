@@ -4027,10 +4027,10 @@ leave 分开 / 过期级联 / 观众读不续命 / 读写权限矩阵 / 观众�
 |---|---|
 | `rounds[].round` | 回合号，1 起。**当前回合 = 数组最后一条**，不另存指针 |
 | `rounds[].phase` | `creating` / `screening` / `voting` / `settled` |
-| `rounds[].entries[]` | `{ entryId, userId, prompt, cardNames[], videoUrl, posterUrl, placeholder, modelTier, submittedAt }`，一人一条（重复交覆盖）。★ `entryId`（2026-11-24）是这条投稿的**稳定 id**：首次交片生成、覆盖提交**不变**，也是举报 `game-entry` 的 targetId；老房间的存量投稿没有它（快照回 `null`） |
+| `rounds[].entries[]` | `{ entryId, userId, prompt, cardNames[], roles, items, videoUrl, posterUrl, placeholder, modelTier, submittedAt }`，一人一条（重复交覆盖）。★ `entryId`（2026-11-24）是这条投稿的**稳定 id**：首次交片生成、覆盖提交**不变**，也是举报 `game-entry` 的 targetId；老房间的存量投稿没有它（快照回 `null`）。★ `roles` / `items`（2026-11-28）= 这一段实际点名使用的人物卡 / 道具卡数，缺省 0（老客户端不发） |
 | `rounds[].likes[]` | `{ userId, targetUserId, at }`，一人一条一次 |
 | `rounds[].votes[]` | `{ userId, targetUserId, at }`，`targetUserId: null` = 弃权（弃权也留一行，否则「全员表态」凑不齐） |
-| `rounds[].settlement` | `{ ranking[], winners[], settledAt }`；`ranking` 每行带两个榜、综合名次、扣血与最终 hp |
+| `rounds[].settlement` | `{ ranking[], winners[], settledAt }`；`ranking` 每行带两个榜、综合名次、扣血、最终 hp 与两个计分输入 `roles` / `items`（2026-11-28）。`phaseScores` 不落库（读的时候从这份榜现算，见「段分账本」） |
 | `rounds[].eventPicks[]` | 第 2/4/6 回合结算后的**事件选择** `{ userId, optionId, at }`，一人一行、第一选作数；`optionId: "skip"` = App 的跳过出口。**不存事件 id**：出哪个事件是 `(roomCode, round)` 的纯函数（`config/gameEvent.eventFor`） |
 
 ★ 为什么内嵌：一桌 ≤8 人、一回合 ≤8 条作品，8 回合的文档也只有几十 KB（Mongo 上限 16MB）；
@@ -4053,7 +4053,7 @@ leave 分开 / 过期级联 / 观众读不续命 / 读写权限矩阵 / 观众�
 | POST | `/api/game/rooms/:code/rounds/phase` | **仅房主** | `{ phase: "screening" \| "voting" }` 推进阶段 |
 | POST | `/api/game/rooms/:code/rounds/like` | 房间成员 | `{ targetUserId }` 点赞（只在 `screening`）→ 回合快照 |
 | POST | `/api/game/rooms/:code/rounds/vote` | 房间成员 | `{ targetUserId: string \| null }` 投票 / 弃权（只在 `voting`）→ 回合快照 |
-| POST | `/api/game/rooms/:code/rounds/settle` | 房主 / 全员已投后任何成员 | 两个榜 + 扣血 + 淘汰 → `{ round, phase:"settled", settlement }` |
+| POST | `/api/game/rooms/:code/rounds/settle` | 房主 / 全员已投后任何成员 | 两个榜 + 扣血 + 淘汰 + 每段段分账本 → `{ round, phase:"settled", settlement }` |
 | GET | `/api/game/rooms/:code/rounds/events` | 房间成员 | 第 2/4/6 回合结算后的**待选事件**（服务端出题，同房间同回合同一个） |
 | POST | `/api/game/rooms/:code/rounds/events/choice` | 房间成员 | `{ optionId }` 记下我的选择（幂等，第一选作数）→ `{ myChoice, allChosen }` |
 | POST | `/api/game/rooms/:code/rounds/next` | **仅房主** | 回合 +1、`creating`；保留历史回合；到胜者名额 → 落库 `over` + 409 `GAME_OVER` |
@@ -4064,10 +4064,19 @@ events/choice）对观众一律 **403 `SPECTATOR_NOT_ALLOWED`**（判据只有 `
 `GET rounds/events` **不在**观众可读范围（照旧 409 `NOT_IN_ROOM`）。观众不参与
 `allSubmitted` / `likesPending` / `votesPending` 的计数（那三处只数 `members`）。
 
-**交片请求体**：`{ prompt: string, cardNames?: string[], videoUrl?: string, posterUrl?: string,
-placeholder?: boolean, modelTier?: string }`
+**交片请求体**：`{ prompt: string, cardNames?: string[], roles?: number, items?: number,
+videoUrl?: string, posterUrl?: string, placeholder?: boolean, modelTier?: string }`
 - `prompt` 必填、按**码点数** ≤ 80（与 App `PROMPT_BASE_MAX` 对齐；空 / 超长 400）；
 - `cardNames` 最多 20 个、每个 1~64 字（空数组 = 空镜，照样能交）；
+- **`roles` / `items`（2026-11-28，联机计分链的两个输入）**：这一段**实际点名使用的人物卡数 /
+  道具卡数**（道具 = 挂在这些人物卡上的那些，与 App `rules.castCardsOf` 同一个来源）。
+  **可选、缺省 0**：老客户端不发这两个字段照常交片，这一段的人物 / 道具分就是 0（与升级前一致）。
+  只认**非负整数 ≤ 64**（`config/gameRound.CARD_COUNT_MAX` 防呆上限，不是产品口径）；
+  负数 / 小数 / 字符串 / 布尔 / 爆表 → 400 `BAD_ENTRY_FIELD`（带 `field`），一条都不落库。
+  覆盖提交照常替换这两个数（重交 = 这一期的完整事实）。
+  ★ 字段名与 App `src/studio/game/scoring.ts` 的 `PhaseScoreEntry.roles / .items` **逐字一致**；
+  本契约里**不叫** `charCards / propCards` —— App 的账本读的是 `roles / items`，两仓名字对不上
+  会让下发的账本白拿（App 只能再映射一次）。
 - `videoUrl` / `posterUrl` ≤ 2048 字（只挡整段 base64，不校验主机）；
 - `placeholder` 只认布尔；`modelTier` ≤ 32 字（`draft` / `hd` / `cinema`，不在这里枚举 —— 档位表在 App）。
 - ★ **`entryId` 不是请求字段**（发了会被忽略）：它由服务端在首次交片时生成，
@@ -4103,6 +4112,8 @@ placeholder?: boolean, modelTier?: string }`
 1. **两个榜**用竞赛排名（并列同名次：2,2,1 → 1,1,3）：`likeRank` 按点赞数、`voteRank` 按票数。
 2. `composite = likeRank + voteRank`；综合名次**不并列**，排序键依次是
    `composite` → `voteRank` → `votes` → `likes` → `userId`（与 App `tallyRound` 完全同序）。
+   ★ 两个计分输入 `roles` / `items` **不进排序键**：它们是段分的输入，不是这一回合的名次依据 ——
+   卡多卡少不会把别人的名次挤下去（顺序只由赞 / 票 / userId 定，见 2026-11-28 的段分账本）。
 3. 扣血（`config/gameRound.damageForRank`，App `rules.damageForRank` 同式）：
 
    ```
@@ -4131,14 +4142,46 @@ placeholder?: boolean, modelTier?: string }`
 { "ok": true, "round": 1, "phase": "settled",
   "settlement": {
     "ranking": [{ "userId": "…", "name": "…", "likes": 2, "votes": 1,
+                  "roles": 2, "items": 1,
                   "likeRank": 1, "voteRank": 1, "composite": 2,
                   "damage": 5, "hp": 95, "eliminated": false }],
-    "winners": ["…"]   // 只在剩到胜者名额时出现；空数组 = 同归于尽（平局）
+    "winners": ["…"],   // 只在剩到胜者名额时出现；空数组 = 同归于尽（平局）
+    "phaseScores": [
+      { "round": 1, "entries": [
+        { "playerId": "…", "seconds": 10, "roles": 2, "items": 1,
+          "likes": 2, "votes": 1, "base": 100,
+          "rolePoints": 40, "itemPoints": 6, "likePoints": 8, "votePoints": 12,
+          "total": 166 } ] } ]
   } }
 ```
 
 `ranking` 从好到差排好；`winners` 是 **userId 数组**（与 App `winnersOf` 的形状一致），
 按 hp 降序、同血按 userId 定序（settle 与下一次 `next` 的 `GAME_OVER.winners` 是同一串）。
+
+#### 段分账本 `phaseScores`（2026-11-28，联机计分链）
+
+App 的计分链（`src/studio/game/scoring.ts`）：`段分 = 100 + 20×人物卡 + 6×道具卡 + 4×赞 + 12×票`，
+一局总分 = 各段段分相加（每段 10 秒）。联机局的段分**由服务端算好下发**，App 的
+`matchLeaderboardOf` 原样吃（`RemoteSettlement.phaseScores`），联机时不再自己重算。
+
+- `phaseScores` 是**到这一回合为止**每段一条的账本：长度 = 已结算段数（第 1 回合 → 1 条，
+  第 2 回合 → 2 条…），按 `round` 升序；**只含已结算的回合**（正在打的那一段没有榜，也算不出分）。
+- 每一项 = App `PhaseScore` **逐字同形**：
+  `{ round, entries: [{ playerId, seconds, roles, items, likes, votes, base, rolePoints, itemPoints,
+  likePoints, votePoints, total }] }`。
+  `playerId` 的值是服务端 `userId`（字段名照 App 的账本，不另起 `userId`）；`seconds` 恒 **10**
+  （每段固定 10 秒，出片实测 10.04 秒也不覆盖计分口径，否则 6 段合计不是 60 秒）。
+- `ranking[].roles / items` = **这一回合**该玩家交片时报的两个数（老客户端没报 → 0）；
+  同一份数也进了 `phaseScores` 里对应的那一段，两处逐项一致。
+- **系数只有一处**：`src/config/gameScoring.js`（与 App `scoring.ts` 逐字一致，文件头写明
+  "改一处要同步"）。段分从落库的 `settlement.ranking` **现算**（不另存一份段分，避免第二处真相）；
+  老结算行没有 `roles/items` → 按 0（段分只剩基础 + 赞 + 票），不报错。
+- **历史回合**里也有：第 k 回合的 `settlement.phaseScores` 是到第 k 回合为止的账本（同一个现算函数），
+  从哪一屏读都是同一本账。`GET .../rounds/history` 的 `settlement` 形状与 settle 完全一致。
+- ⚠ 现算的后果：改 `gameScoring` 的系数会**连历史回合的段分一起变**（App 本机账本不会）。
+  今天读它的只有联机实时榜；要冻结历史分数得把每段段分落库（还没做）。
+- **降级**：老服务端 / 老房间没有 `phaseScores`、`ranking` 里没有 `roles/items` —— App 按"没有这一位"
+  处理（联机实时排行榜不弹，其余照旧）；**不要**拿本机卡数硬拼一份账本（那是伪造服务端不知道的数据）。
 
 ### 回合间事件：第 2/4/6 回合结算后的三选一（服务端出题，2026-11-23）
 
@@ -4243,9 +4286,14 @@ App 的「战绩 + 每回合影片回放」用它一次读全：房间文档 `ro
                     "cardNames": ["…"], "videoUrl": "…", "posterUrl": "…",
                     "placeholder": false, "modelTier": "draft", "likes": 2, "votes": 1 }],
       "settlement": { "ranking": [{ "userId": "…", "name": "…", "likes": 2, "votes": 1,
+                                    "roles": 2, "items": 1,
                                     "likeRank": 1, "voteRank": 1, "composite": 2,
                                     "damage": 5, "hp": 95, "eliminated": false }],
-                      "winners": ["…"] } },
+                      "winners": ["…"],
+                      "phaseScores": [{ "round": 1, "entries": [{ "playerId": "…", "seconds": 10,
+                                    "roles": 2, "items": 1, "likes": 2, "votes": 1,
+                                    "base": 100, "rolePoints": 40, "itemPoints": 6,
+                                    "likePoints": 8, "votePoints": 12, "total": 166 }] }] } },
     { "round": 2, "settled": false, "entries": [ … ] }
   ],
   "summary": {
@@ -4261,6 +4309,9 @@ App 的「战绩 + 每回合影片回放」用它一次读全：房间文档 `ro
   （一局最多 8 回合，整份回包只有几十 KB）。
 - `settled`：`settlement` 落没落库（settle 在同一次原子更新里写 phase 与 settlement，两者等价）。
   `settlement` 只在已结算的回合出现（形状里它是**可选的**，不是 `null`）。
+- 已结算回合的 `settlement` 与 settle 回包**同一形状**：`ranking[]` 带两个计分输入
+  `roles` / `items`，并带 `phaseScores`（**到那一回合为止**的段分账本，2026-11-28；
+  形状与 `settlement.phaseScores` 那一段相同）。老房间没有这两样时如实缺省，不现编。
 - `entries[]`：与回合快照的 entries 同一条「只存 id、名字现拼」纪律，**按座位排**（中途退房的人
   排最后）；比快照多一个 `modelTier`（回放 / 复盘要显示当时用的档位），**不含** `likedByMe` /
   `votedByMe`（历史是公共事实，不是「我」的视角）。`likes` / `votes` 仍是**计数**，谁投给谁不暴露。
@@ -4297,7 +4348,7 @@ App 的「战绩 + 每回合影片回放」用它一次读全：房间文档 `ro
 | HTTP | `code` | 什么时候 |
 |---|---|---|
 | 400 | `BAD_PROMPT` / `PROMPT_TOO_LONG` | prompt 不是字符串 / 空 / 超 80 字 |
-| 400 | `BAD_CARD_NAMES` / `BAD_ENTRY_FIELD` | 卡名不是字符串数组 / 越界；videoUrl / posterUrl / placeholder / modelTier 类型或长度不对 |
+| 400 | `BAD_CARD_NAMES` / `BAD_ENTRY_FIELD` | 卡名不是字符串数组 / 越界；videoUrl / posterUrl / placeholder / modelTier / **roles / items**（人物卡数 / 道具卡数）类型、长度或取值范围不对 |
 | 400 | `BAD_TARGET` | 点赞 / 投票的 `targetUserId` 不是合法 id；投票缺这个字段（弃权要显式发 `null`） |
 | 400 | `CANNOT_LIKE_SELF` / `CANNOT_VOTE_SELF` | 给自己点赞 / 投票 |
 | 400 | `BAD_PHASE` | 阶段参数不是 `screening` / `voting` |

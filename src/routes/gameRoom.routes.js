@@ -502,7 +502,10 @@ router.post("/rooms/:code/rounds/start", requireAuth, actLimit, async (req, res,
 /**
  * POST /api/game/rooms/:code/rounds/entries —— 我这一回合的交片（**一人一条，重复提交覆盖**）
  *
- * 请求体：`{ prompt, cardNames: string[], videoUrl?, posterUrl?, placeholder?, modelTier? }`
+ * 请求体：`{ prompt, cardNames: string[], roles?: number, items?: number, videoUrl?, posterUrl?,
+ *   placeholder?, modelTier? }`
+ *   · `roles` / `items` = 这一段实际点名使用的人物卡 / 道具卡数（2026-11-28，联机计分链的两个输入；
+ *     字段名与 App `scoring.ts` 的 `PhaseScoreEntry.roles / .items` 一致）；**可选、缺省 0**。
  * 回包：当前回合快照（与 GET current 同形）
  * ★ 重复提交是**覆盖**（`submittedAt` 刷新），但 `entryId` **保持不变**（2026-11-24：
  *   举报 `game-entry` 认它；客户端不许自带这个字段，服务端说了算）。
@@ -548,6 +551,8 @@ router.get("/rooms/:code/rounds/current", requireAuth, pollLimit, async (req, re
  *   posterUrl, placeholder, modelTier, likes, votes }], settlement? }],
  *   summary: { roundsPlayed, perPlayer:[{ userId, name, hp, wins, likesTotal, votesTotal, bestRound? }] } }`
  * ★ 全部回合（含正在打的，`settled:false`）、按 round 升序、不翻页；`settlement` 只在已结算的回合出现。
+ * ★ 已结算回合的 `settlement` 带 `ranking[].roles / items` 与 `phaseScores`（**到那一回合为止**的段分账本，
+ *   与 settle 回包同一份现算；2026-11-28）。
  * ★ 战绩口径（wins / likesTotal / votesTotal / bestRound）写在 service.getHistory 文件头与
  *   docs/api-contract.md「历史回合与战绩」—— 两处同一份，别在客户端再算一遍。
  * ★ 房间过期被懒清理 → 404（历史没另存一份，见契约的「还没做」）。
@@ -623,8 +628,12 @@ router.post("/rooms/:code/rounds/vote", requireAuth, actLimit, async (req, res, 
 /**
  * POST /api/game/rooms/:code/rounds/settle —— 两个榜 + 综合名次 + 扣血 + 淘汰（**房主**，或全员已投票后任何成员）
  *
- * 回包：`{ ok, round, phase:"settled", settlement:{ ranking:[{ userId, name, likes, votes, likeRank,
- *   voteRank, composite, damage, hp, eliminated }], winners? } }`
+ * 回包：`{ ok, round, phase:"settled", settlement:{ ranking:[{ userId, name, likes, votes, roles, items,
+ *   likeRank, voteRank, composite, damage, hp, eliminated }], winners?, phaseScores? } }`
+ * ★ `roles` / `items` = 这一段该玩家的人物卡 / 道具卡数（2026-11-28，交片时报的数；老房间没有 → 0）。
+ * ★ `phaseScores` = **到这一回合为止**每段一条的段分账本（App `PhaseScore` 形状：`{ round, entries:[{
+ *   playerId, seconds, roles, items, likes, votes, base, rolePoints, itemPoints, likePoints, votePoints,
+ *   total }] }`）；段分与分项都由服务端算好，联机排行榜不用自己重算（公式见 `config/gameScoring`）。
  * ★ `winners` 只在「剩到胜者名额」时出现（4/8 人局剩 2 人、2 人局剩 1 人）：`winners` = userId 数组。
  * ★ 幂等：已结算的回合再调回**同一份**落库结果，不会重复扣血。
  * 错误码：403 `NOT_HOST`（未全员投票且不是房主）/ 404 `ROUND_NOT_FOUND` / 409 `WRONG_PHASE` / 409 `NO_ENTRIES`
