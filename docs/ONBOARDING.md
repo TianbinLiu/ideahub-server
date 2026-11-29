@@ -110,6 +110,14 @@ pub/sub，pm2 cluster 的另一个实例上的写也能推过来；没有 Redis 
 `docs/api-contract.md`「工坊对局：回合引擎」。打完一局（`next` 遇 `GAME_OVER`）时房间会落成 `over`
 并写 `winners` / `finishedAt`，任何人读房间快照的 `state` / `winners` 都能判结束与平局。
 
+**工坊对局 · 联机计分（2026-11-28）**：每段交片可带两个可选计分输入 `roles` / `items`（这一段实际
+点名的人物卡 / 道具卡数，缺省 0；老客户端不发也照常交片）；`rounds/settle` 的结算榜每行带这两个数，
+并下发 `settlement.phaseScores` —— **到这一回合为止**每段一条的段分账本（App `PhaseScore` 同形：
+`playerId` / `seconds` / `roles` / `items` / `likes` / `votes` + 五项分项 + `total`），段分由服务端算好，
+App 的联机实时排行榜直接吃、不再自己重算。系数唯一出处是 `src/config/gameScoring.js`（与 App
+`src/studio/game/scoring.ts` 逐字一致，文件头写着"改一处要同步"）；账本从落库的结算榜**现算**，
+不另存段分。形状见 `docs/api-contract.md`「段分账本 `phaseScores`」。
+
 **工坊对局 · 回合间事件（可选，缺省开，2026-11-23）**：第 2/4/6 回合结算之后的三选一**由服务端出题**
 （同一房间同一回合所有人看到同一个事件；之前只在本机跑，跨端会对不上）。事件表 / 触发回合 /
 确定性抽选 / 效果拆分是**代码常量**（`src/config/gameEvent.js`，与 App `rules.GAME_EVENTS` 同口径）：

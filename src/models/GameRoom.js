@@ -99,6 +99,15 @@ const roundEntrySchema = new mongoose.Schema(
     prompt: { type: String, required: true },
     /** 卡名（App 侧的卡在客户端是完整 GameCard；服务端只保留展映 / 复盘要看的那几个字） */
     cardNames: { type: [String], default: [] },
+    /**
+     * 这一段**实际点名使用的人物卡数 / 道具卡数**（2026-11-28，联机计分链的两个输入）。
+     * ★ 由 App 交片时提交（从桌面卡 + 挂在角色身上的道具数出来，见 App `ui/entryPayload`）；
+     *   缺省 0：**老客户端不发这两个字段**，照旧能交片，计分里这两项为 0（与升级前一致）。
+     * ★ 为什么服务端只存数、不存卡：服务端没有卡目录（卡是本机事实），计分要的只是"这一段用了几张"。
+     * ★ 覆盖提交照常替换这两个数（与 prompt / cardNames 同一条：重交 = 这一期的完整事实）。
+     */
+    roles: { type: Number, default: 0, min: 0 },
+    items: { type: Number, default: 0, min: 0 },
     /** 真出片的地址（G4 之后才有；今天占位片的 videoUrl 是 App 本地的占位资源） */
     videoUrl: { type: String, default: null },
     posterUrl: { type: String, default: null },
@@ -155,6 +164,13 @@ const settlementRowSchema = new mongoose.Schema(
     userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
     likes: { type: Number, required: true },
     votes: { type: Number, required: true },
+    /**
+     * 这一回合该玩家交片时报的**人物卡 / 道具卡数**（2026-11-28，计分链）。
+     * ★ 结算是这一回合的终态，所以把两个计分输入一起冻在榜上（`phaseScores` 由这些行现算）；
+     *   老结算行没有这两格 → 读的时候按 0（见 services/gameRound.service 的 settlementOf）。
+     */
+    roles: { type: Number, default: 0, min: 0 },
+    items: { type: Number, default: 0, min: 0 },
     likeRank: { type: Number, required: true },
     voteRank: { type: Number, required: true },
     composite: { type: Number, required: true },

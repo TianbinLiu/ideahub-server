@@ -67,6 +67,13 @@ const PROMPT_MAX = 80;
 /** 一套卡面最多几张（4 角色 + 1 场景 + 装备，今天远不到 20；留一个防呆上限，不是产品口径） */
 const CARD_NAMES_MAX = 20;
 const CARD_NAME_MAX = 64;
+/**
+ * 交片时「人物卡数 / 道具卡数」两个计分输入的防呆上限（2026-11-28，联机计分链）。
+ * ★ 不是产品口径：桌面 5 个卡位 + 每人最多 3 件道具（事件加成最多 4 件），实际远小于 64。
+ *   这里只挡「明显不是卡数」的输入（负数 / 小数 / 字符串 / 爆表），坏值在**入口**就 400，
+ *   不让它落库再把段分撑爆 —— App 那边的 pure 函数只按 0 兜底，不替服务端校验。
+ */
+const CARD_COUNT_MAX = 64;
 /** 视频 / 封面地址上限：只挡把整段 base64 塞进来的输入，不校验主机（App 送的是 Cloudinary / 方舟地址） */
 const URL_MAX = 2048;
 const MODEL_TIER_MAX = 32;
@@ -90,6 +97,7 @@ module.exports = {
   PROMPT_MAX,
   CARD_NAMES_MAX,
   CARD_NAME_MAX,
+  CARD_COUNT_MAX,
   URL_MAX,
   MODEL_TIER_MAX,
   enabled,

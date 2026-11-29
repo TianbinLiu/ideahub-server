@@ -17,7 +17,7 @@
  * | `setPhase`     | 房主推进 `screening` / `voting`（`screening` 要全员已交片） |
  * | `likeEntry`    | 点赞（只在 `screening`；一人一条一次；不能给自己；**幂等**） |
  * | `voteEntry`    | 投票（只在 `voting`；不能给自己；`null` = 弃权；一人一次，**幂等**） |
- * | `settle`       | 两个榜 + 综合名次 + 扣血 + 淘汰 + 胜者（房主，或全员已投票时任何成员） |
+ * | `settle`       | 两个榜 + 综合名次 + 扣血 + 淘汰 + 胜者 + **每段段分账本 `phaseScores`**（房主，或全员已投票时任何成员） |
  * | `getRoundEvent` / `chooseRoundEvent` | 第 2/4/6 回合结算后的三选一（服务端出题、跨端一致；只有 hp 由服务端落） |
  * | `nextRound`    | 回合 +1、回到 `creating`（**仅房主**；保留历史；只剩胜者名额时把房间落成 `over` + `GAME_OVER`） |
  *
@@ -52,6 +52,8 @@ const User = require("../models/User");
 const gameRoom = require("./gameRoom.service");
 const roomConfig = require("../config/gameRoom");
 const config = require("../config/gameRound");
+// 段分公式 / 系数（唯一出处；与 app 仓 `src/studio/game/scoring.ts` 逐字一致，见那个文件的文件头）
+const scoring = require("../config/gameScoring");
 // 回合间事件（第 2/4/6 回合结算后的三选一）：事件表 / 确定性抽选 / GAME_EVENTS_API 开关都在这里
 const eventConfig = require("../config/gameEvent");
 
@@ -202,10 +204,42 @@ async function snapshotOf(room, round, { viewerId = null } = {}) {
 }
 
 /**
+ * 已结算回合的段分账本（`phaseScores`）：一段一条，按回合号升序。
+ *
+ * ★ 从**落库的 settlement.ranking** 现算，不另存一份：榜上本来就有计分要的四项
+ *   （roles / items / likes / votes），再存一份段分就是第二处真相（改系数时两边会各算各的）。
+ *   排序用回合号（数组顺序是追加顺序，但对外形状不依赖存储顺序，与 getHistory 同一条纪律）。
+ * ★ 只收**已结算**的回合：正在打的那一段没有榜单，也就算不出分。
+ * ★ 老结算行没有 roles/items（2026-11-28 之前落的）→ 按 0，不报错、不丢这一段。
+ * ★ 参数传 `{ round, settlement }` 形状的对象即可（房间文档的回合子文档 / 历史循环里的同一份）。
+ */
+function phaseScoresOf(rounds = []) {
+  return (rounds || [])
+    .filter((round) => round?.settlement)
+    .slice()
+    .sort((a, b) => (Number(a.round) || 0) - (Number(b.round) || 0))
+    .map((round) =>
+      scoring.phaseScoreOf(
+        round.round,
+        (round.settlement.ranking || []).map((row) => ({
+          // App `PhaseScoreEntry.playerId`（值就是服务端的 userId，见 config/gameScoring 的文件头）
+          playerId: String(row.userId),
+          roles: row.roles,
+          items: row.items,
+          likes: row.likes,
+          votes: row.votes,
+        })),
+      ),
+    );
+}
+
+/**
  * 结算回包：把落库的 userId 现拼成 name（与房间快照同一条「只存 id」纪律）。
  * `names` 可选：历史回合一次读多份榜单时由调用方先查好（否则每个回合都要再查一次 User）。
+ * `phaseScores` 可选：**到这一回合为止**的段分账本（由调用方用 `phaseScoresOf` 算好递进来；
+ * 形状 = App `PhaseScore[]`，让 App 联机时不用自己重算段分）。
  */
-async function settlementOf(settlement, names = null) {
+async function settlementOf(settlement, names = null, phaseScores = []) {
   if (!settlement) return null;
   const ranking = settlement.ranking || [];
   const nameMap = names || (await namesOf(ranking.map((row) => row.userId)));
@@ -215,6 +249,9 @@ async function settlementOf(settlement, names = null) {
       name: nameMap.get(String(row.userId)) || null,
       likes: row.likes,
       votes: row.votes,
+      // 两个计分输入（2026-11-28）：人物卡 / 道具卡各几张。老结算行没有这两格 → 0（与 App whole 同一条）
+      roles: scoring.whole(row.roles),
+      items: scoring.whole(row.items),
       likeRank: row.likeRank,
       voteRank: row.voteRank,
       composite: row.composite,
@@ -223,6 +260,7 @@ async function settlementOf(settlement, names = null) {
       eliminated: Boolean(row.eliminated),
     })),
     ...(settlement.winners?.length ? { winners: settlement.winners.map((id) => String(id)) } : {}),
+    phaseScores,
   };
 }
 
@@ -275,6 +313,31 @@ function entryInputOf(body = {}) {
   const tier = optionalText("modelTier", body.modelTier, config.MODEL_TIER_MAX);
   if (!tier.ok) return tier;
 
+  /**
+   * 两个计分输入（2026-11-28，联机计分链）：这一段**实际点名使用的人物卡数 / 道具卡数**。
+   * ★ 字段名与 App `scoring.ts` 的 `PhaseScoreEntry.roles / .items` 逐字一致（不另起 charCards /
+   *   propCards：App 的账本读的是 roles / items，两仓名字对不上会让 App 白拿一份数据）。
+   * ★ **可选、缺省 0**：老客户端不发这两个字段，照旧能交片（这一段的人物 / 道具分就是 0，
+   *   与升级前一致）——向后兼容的判据只在这一处。
+   * ★ 只认**非负整数**（布尔 / 字符串 / 小数 / 负数 / 爆表一律 400 BAD_ENTRY_FIELD）：
+   *   坏值按 0 兜底会把"少算"伪装成"玩家没摆卡"，比整发拒更难查。
+   */
+  const countField = (field) => {
+    const raw = body[field];
+    if (raw === undefined || raw === null) return { ok: true, value: 0 };
+    if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > config.CARD_COUNT_MAX) {
+      return fail("BAD_ENTRY_FIELD", 400, `${field} must be an integer between 0 and ${config.CARD_COUNT_MAX}`, {
+        field,
+        limit: config.CARD_COUNT_MAX,
+      });
+    }
+    return { ok: true, value: raw };
+  };
+  const roles = countField("roles");
+  if (!roles.ok) return roles;
+  const items = countField("items");
+  if (!items.ok) return items;
+
   let placeholder = false;
   if (body.placeholder !== undefined && body.placeholder !== null) {
     if (typeof body.placeholder !== "boolean") {
@@ -288,6 +351,8 @@ function entryInputOf(body = {}) {
     value: {
       prompt,
       cardNames,
+      roles: roles.value,
+      items: items.value,
       videoUrl: video.value,
       posterUrl: poster.value,
       placeholder,
@@ -342,6 +407,11 @@ async function startRound({ userId, code, now = Date.now() }) {
 
 /**
  * POST /api/game/rooms/:code/rounds/entries
+ *
+ * 请求体：`{ prompt, cardNames?, roles?, items?, videoUrl?, posterUrl?, placeholder?, modelTier? }`
+ *   · `roles` / `items` = 这一段实际点名使用的人物卡 / 道具卡数（计分链的两个输入，
+ *     字段名与 App `scoring.ts` 的 `PhaseScoreEntry.roles / .items` 一致）；**可选、缺省 0**，
+ *     老客户端不发也照常交片（见 `entryInputOf` 的 ★）。
  *
  * 一人一条，**重复提交覆盖**（`submittedAt` 刷新）。只在 `phase: "creating"`。
  * ★ 每条投稿有一个**稳定的** `entryId`（首次交片生成、覆盖不换）：举报 `game-entry` 认它，
@@ -412,6 +482,9 @@ async function submitEntry({ userId, code, body, now = Date.now() }) {
   const replaceSet = {
     "rounds.$[r].entries.$[e].prompt": doc.prompt,
     "rounds.$[r].entries.$[e].cardNames": doc.cardNames,
+    // 两个计分输入（2026-11-28）：覆盖提交 = 这一期的完整事实，卡数跟着重交一起换
+    "rounds.$[r].entries.$[e].roles": doc.roles,
+    "rounds.$[r].entries.$[e].items": doc.items,
     "rounds.$[r].entries.$[e].videoUrl": doc.videoUrl,
     "rounds.$[r].entries.$[e].posterUrl": doc.posterUrl,
     "rounds.$[r].entries.$[e].placeholder": doc.placeholder,
@@ -484,6 +557,8 @@ async function getCurrent({ userId, code, now = Date.now() }) {
  *   rounds: [{ round, settled, entries: [{ entryId, userId, name, prompt, cardNames, videoUrl,
  *   posterUrl, placeholder, modelTier, likes, votes }], settlement? }],
  *   summary: { roundsPlayed, perPlayer: [{ userId, name, hp, wins, likesTotal, votesTotal, bestRound? }] } }`
+ *   · 已结算回合的 `settlement` = `{ ranking[{…, roles, items, …}], winners?, phaseScores[] }`
+ *     （`phaseScores` 是"到这一回合为止"的段分账本，与 settle 回包同一份现算，2026-11-28）。
  *
  * ★ 与 `rounds/current` 的分工：那边只回答「现在这一回合」（展映 / 投票屏轮询），这边回答
  *   「这一局从头到尾发生了什么」—— 战绩屏与每回合影片回放一次读全，不给客户端留拼装的口子。
@@ -541,6 +616,12 @@ async function getHistory({ userId, code, now = Date.now() }) {
   const bestRank = new Map();
   let roundsPlayed = 0;
   const roundPayloads = [];
+  /**
+   * 到当前回合为止**已结算**的回合（升序追加）：`phaseScores` 每段一条，由这一份现算。
+   * ★ 不在循环外一次性算整局：历史里每个已结算回合的 settlement 都带"到它为止"的账本，
+   *   与 settle 回包的形状一致（客户端从哪一屏读都是同一本账）。
+   */
+  const settledRounds = [];
 
   for (const round of rounds) {
     const likeCounts = countsOf(round.likes);
@@ -552,7 +633,8 @@ async function getHistory({ userId, code, now = Date.now() }) {
     let settlement = null;
     if (settled) {
       roundsPlayed += 1;
-      settlement = await settlementOf(round.settlement, names);
+      settledRounds.push(round);
+      settlement = await settlementOf(round.settlement, names, phaseScoresOf(settledRounds));
       (round.settlement.ranking || []).forEach((row, index) => {
         const key = String(row.userId);
         if (index === 0) wins.set(key, (wins.get(key) || 0) + 1);
@@ -850,6 +932,9 @@ function competitionRank(counts, index) {
  * 错误：409 `NOT_IN_ROOM` / 404 `ROUND_NOT_FOUND` / 409 `WRONG_PHASE` / 403 `NOT_HOST`（未投完且非房主）/
  *      409 `NO_ENTRIES`。
  * ★ 幂等：已经 `settled` 就回**落库的同一份**结算（重复点击、自动触发与房主手点撞在一起都不重复扣血）。
+ * ★ 结算榜每行多两个计分输入 `roles` / `items`（这一段该玩家的人物卡 / 道具卡数，交片时存的），
+ *   并同时下发 `settlement.phaseScores`：**到这一回合为止**每段一条的段分账本（App `PhaseScore` 形状，
+ *   段分与五项分项都由 `config/gameScoring` 算好，App 联机时不用自己重算）。老房间没有这两个数 → 0。
  */
 async function settle({ userId, code, now = Date.now() }) {
   const room = await gameRoom.loadRoom(code, now);
@@ -861,7 +946,13 @@ async function settle({ userId, code, now = Date.now() }) {
   const round = currentRoundOf(room);
   if (!round) return fail("ROUND_NOT_FOUND", 404, "this room has no active round");
   if (round.phase === "settled") {
-    return { ok: true, round: round.round, phase: "settled", settlement: await settlementOf(round.settlement) };
+    // 幂等：回**落库的同一份**结算 + 这本账（到这一回合为止；重启 / 重复点击都不重算）
+    return {
+      ok: true,
+      round: round.round,
+      phase: "settled",
+      settlement: await settlementOf(round.settlement, null, phaseScoresOf(room.rounds)),
+    };
   }
   if (round.phase !== "voting") {
     return fail("WRONG_PHASE", 409, `settle is only allowed in voting (current phase: ${round.phase})`, {
@@ -889,7 +980,14 @@ async function settle({ userId, code, now = Date.now() }) {
   const voteCounts = countsOf(round.votes);
   const rows = entries.map((entry) => {
     const key = String(entry.userId);
-    return { userId: key, likes: likeCounts.get(key) || 0, votes: voteCounts.get(key) || 0 };
+    return {
+      userId: key,
+      // 两个计分输入（2026-11-28）：交片时存的卡数，老投稿没有这两格 → 0（与 App whole 同一条）
+      roles: scoring.whole(entry.roles),
+      items: scoring.whole(entry.items),
+      likes: likeCounts.get(key) || 0,
+      votes: voteCounts.get(key) || 0,
+    };
   });
   const likeSeries = rows.map((row) => row.likes);
   const voteSeries = rows.map((row) => row.votes);
@@ -917,6 +1015,9 @@ async function settle({ userId, code, now = Date.now() }) {
       userId: oidOf(row.userId),
       likes: row.likes,
       votes: row.votes,
+      // 两个计分输入一起冻在榜上：下一回合读历史 / 现算 phaseScores 只认这一份（2026-11-28）
+      roles: row.roles,
+      items: row.items,
       likeRank: row.likeRank,
       voteRank: row.voteRank,
       composite: row.composite,
@@ -968,11 +1069,21 @@ async function settle({ userId, code, now = Date.now() }) {
     if (!fresh) return fail("ROOM_NOT_FOUND", 404, "no room with this code (wrong code, or it has expired)");
     const freshRound = currentRoundOf(fresh);
     if (freshRound?.phase === "settled") {
-      return { ok: true, round: freshRound.round, phase: "settled", settlement: await settlementOf(freshRound.settlement) };
+      return {
+        ok: true,
+        round: freshRound.round,
+        phase: "settled",
+        settlement: await settlementOf(freshRound.settlement, null, phaseScoresOf(fresh.rounds)),
+      };
     }
     return fail("SETTLE_CONFLICT", 409, "the round changed concurrently, please refresh");
   }
-  return { ok: true, round: round.round, phase: "settled", settlement: await settlementOf(settlementDoc) };
+  return {
+    ok: true,
+    round: round.round,
+    phase: "settled",
+    settlement: await settlementOf(settlementDoc, null, phaseScoresOf(updated.rounds)),
+  };
 }
 
 /**
