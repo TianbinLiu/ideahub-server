@@ -158,6 +158,10 @@ function debtOf(w) {
  *   ③ 免费版：每过一个 UTC 日往 plan 里补 `dailyTokens`，补到 `dailyCapTokens` 为止、绝不往下削（`day` 抢占）
  *      付费套餐：cycle 落后于当前月 → plan 归位到套餐当月额度，addon 不动（`cycle` 抢占）
  * 并发时只有一个请求能匹配到条件，另一个自然落空——不会重复发放。
+ *
+ * ★ 游客（guest === true）**不建钱包**：① 那一发就是「新人额度」的印钱口。游客期间读钱包拿到的是
+ *   全 0 的只读快照（不落库），升级成正式账号后的第一次触达才真正发 welcomeTokens + 当天 dailyTokens
+ *   —— 与「游客不给 AI 额度、升级后才发」是同一件事（2026-11-29 主人口径）。
  */
 async function ensureWallet(userId, now = new Date()) {
   const cycle = currentCycle(now);
@@ -169,7 +173,8 @@ async function ensureWallet(userId, now = new Date()) {
   const plan0 = free0 ? Number(p0.dailyTokens) || 0 : p0.monthlyTokens;
   const addon0 = Number(p0.welcomeTokens) || 0;
   const created = await User.findOneAndUpdate(
-    { _id: userId, tokenWallet: { $exists: false } },
+    // ★ `guest: {$ne:true}`：游客不建钱包（走下面的游客分支拿全 0 快照）；正式账号的 guest 是 false / 缺字段，照常命中
+    { _id: userId, guest: { $ne: true }, tokenWallet: { $exists: false } },
     {
       $set: {
         // ★ debt / debtSince 一并写死初值：不写的话老路径读出来是 undefined，
@@ -189,8 +194,18 @@ async function ensureWallet(userId, now = new Date()) {
     return shape(created);
   }
 
-  let cur = await User.findById(userId).select(SELECT).lean();
-  if (!cur?.tokenWallet) return null; // 用户不存在
+  let cur = await User.findById(userId).select(`${SELECT} guest`).lean();
+  if (!cur?.tokenWallet) {
+    // 游客：不建钱包、不发新人额度（① 那条创建就是印钱口：welcomeTokens + 当天 dailyTokens）。
+    // 给一份全 0 的只读快照 —— GET /api/me/wallet 对游客要回 200 + 0，不是 404
+    // （404 会被 App 当成「这台服务器没有钱包功能」）。升级成正式账号后的第一次触达才真的建钱包、发额度。
+    if (cur?.guest === true) {
+      return shape({
+        tokenWallet: { plan: 0, addon: 0, planId: DEFAULT_PLAN_ID, cycle, day: null, debt: 0, debtSince: null, paidEver: false },
+      });
+    }
+    return null; // 用户不存在
+  }
 
   // ② 老钱包回填 paidEver（只跑一次：写成 true / false 之后这个分支就再也进不来）。
   //   ★ 条件带 $exists:false：回填与一笔并发的充值（credit 会把它 $set 成 true）撞车时，回填那一发落空，不会把 true 改回 false。

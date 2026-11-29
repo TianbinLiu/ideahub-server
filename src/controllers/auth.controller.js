@@ -9,16 +9,25 @@ const { signToken } = require("../utils/jwt");
 const { normalizeNewUsername, CI_COLLATION } = require("../utils/username");
 const { grantSignupBonus } = require("../services/points.service");
 const { countryOf, regionOf } = require("../utils/geo");
+// 游客总开关：能力位 guestEnabled 与 /api/auth/guest 的 503 读同一处（utils/guest 一处实现）
+const { guestAccountsEnabled } = require("../utils/guest");
 
 function serializeAuthUser(user) {
+  const guest = user.guest === true;
   return {
     _id: user._id,
     username: user.username,
     uid: user.uid ?? null,
-    email: user.email,
+    // ★ 游客的 email 是 hash 派生的合成地址（guest_xxx@guest.ideahub.local），不能用来登录，
+    //   也不该出现在界面上 —— 对外一律给 ""（判否定：缺邮箱）。升级绑定后 guest=false，给真实值。
+    email: guest ? "" : user.email,
     role: user.role,
     avatarUrl: user.avatarUrl || "",
     hasPassword: Boolean(user.passwordHash),
+    // 游客标记（2026-11-29）：正式账号恒为 false；App 拿它决定要不要显示「绑定账号」入口。
+    guest,
+    // 游客有效期（ISO）：滑动续期，每次 POST /api/auth/guest 刷新；正式账号为 null。
+    guestExpiresAt: guest && user.guestExpiresAt ? new Date(user.guestExpiresAt).toISOString() : null,
     // 同意到哪一版用户协议（空串 = 没同意过）。App 端登录/冷启动拿它对账：
     // 服务端已有当前版本就不再弹补签门（POST /api/me/accept-terms 是写入口）
     termsAcceptedVersion: user.termsAcceptedVersion || "",
@@ -191,7 +200,7 @@ async function login(req, res, next) {
 
 async function me(req, res, next) {
   try {
-    const user = await User.findById(req.user._id).select("_id username uid email role avatarUrl passwordHash termsAcceptedVersion ipRegion");
+    const user = await User.findById(req.user._id).select("_id username uid email role avatarUrl passwordHash termsAcceptedVersion ipRegion guest guestExpiresAt");
     if (!user) {
       throw new AppError({
         code: CODES.UNAUTHORIZED,
@@ -351,6 +360,25 @@ function getAuthCapabilities(req, res) {
     oauthEnabled: oauthEnabled && providers.length > 0,
     phoneEnabled,
     providers,
+    // 游客登录（2026-11-29）：App 先探这一位再决定摆不摆「以游客身份进入」。
+    // guestUpgrade 是游客能绑定成正式账号的通道；开关关掉时一并给空数组。
+    guestEnabled: guestAccountsEnabled(),
+    guestUpgrade: guestAccountsEnabled() ? ["email", "phone"] : [],
+    // ★ 游客能力位（2026-11-29 第二版，主人口径：**游客只能点击手机入口去浏览视频**）。
+    //   App 读这里决定摆什么，不在客户端硬编码 —— 服务端改规则不用发版。
+    //   browse=true 是游客唯一允许的一类：视频流 / 作品详情 / 分区 / 评论读 / 搜索；
+    //   play=false：/api/game 全部（大厅 / 房间 / 观战 / 对局 / 券）403；
+    //   aiGenerate=false：/api/ark /api/tts /api/minimax /api/runway /api/asr、数字人 / 客服聊天、
+    //     老师里的生成类，全部 403（读端点与 health 照旧）；
+    //   aiCredits / tickets = 0：游客身份期间恒为 0（不建钱包、不懒发券），升级成正式账号那一刻才发。
+    guests: {
+      browse: true,
+      play: false,
+      write: false,
+      aiGenerate: false,
+      aiCredits: 0,
+      tickets: 0,
+    },
     fallback: {
       forceOauth,
       forceOauthInCn,
@@ -359,4 +387,15 @@ function getAuthCapabilities(req, res) {
 }
 
 
-module.exports = { register, login, me, setPassword, changePassword, logoutAllSessions, getAuthCapabilities };
+module.exports = {
+  register,
+  login,
+  me,
+  setPassword,
+  changePassword,
+  logoutAllSessions,
+  getAuthCapabilities,
+  // ★ 给 controllers/guest.controller 用：游客与正式登录必须是**同一个**序列化器（同形），
+  //   两边各写一份的话，加字段（如 guest / termsAcceptedVersion）迟早只加一边。
+  serializeAuthUser,
+};

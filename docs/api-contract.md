@@ -2097,6 +2097,9 @@ body `{ roles: [{ label, desc }] }`（**1~9 条**，见上面 `roles` 的铁则 
 |---|---|---|
 | POST | `/api/auth/register` | `{ username, email, password }`，password ≥ 6；冲突 409。**不接受 displayName**（controller 只解构 username/email/password/role），昵称要注册后补一次 profile |
 | POST | `/api/auth/login` | `{ emailOrUsername, password }` —— 字段名不是 `account`；用户名和邮箱都能填 |
+| POST | `/api/auth/guest` | `{ guestKey, nickname? }`（`deviceId` 同义）→ 游客账号 + token，**幂等**。详见下面「游客账号（2026-11-29）」 |
+| POST | `/api/auth/guest/upgrade/start` | 游客 token。`{ mode:"email"\|"phone", email?\|phone? }` → 发验证码；被占用 409 `ACCOUNT_TAKEN` |
+| POST | `/api/auth/guest/upgrade/verify` | 游客 token。`{ mode, email?\|phone?, code, username, password, displayName? }` → **同一个 `_id`** 升级为正式账号 + 新 token |
 | GET | `/api/auth/me` | 只返回登录态字段（`_id/username/email/role/avatarUrl`），**不含 displayName/bio** |
 | GET | `/api/me/profile` | 本次新增，对称于既有的 PUT，返回 `username/displayName/bio/avatarUrl/role/createdAt`。缺了它换设备登录后昵称会退回 username |
 | PUT | `/api/me/profile` | `{ displayName?, bio?, avatarUrl? }`，返回更新后的 user |
@@ -2106,7 +2109,7 @@ body `{ roles: [{ label, desc }] }`（**1~9 条**，见上面 `roles` 的铁则 
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/auth/capabilities` | 无需鉴权。服务端用 `detectRegion(req)` 认**请求的出口 IP**，返回 `{ region, country, emailPasswordEnabled, oauthEnabled, phoneEnabled, providers[] }`。大陆 IP 关掉 `oauthEnabled`（Google 在墙内点了只会转圈）；短信通道没真配则 `phoneEnabled=false`（不摆发不出码的死按钮）。可用 `AUTH_FORCE_OAUTH` / `AUTH_FORCE_OAUTH_IN_CN` 强制覆盖 |
+| GET | `/api/auth/capabilities` | 无需鉴权。服务端用 `detectRegion(req)` 认**请求的出口 IP**，返回 `{ region, country, emailPasswordEnabled, oauthEnabled, phoneEnabled, providers[] }`。大陆 IP 关掉 `oauthEnabled`（Google 在墙内点了只会转圈）；短信通道没真配则 `phoneEnabled=false`（不摆发不出码的死按钮）。可用 `AUTH_FORCE_OAUTH` / `AUTH_FORCE_OAUTH_IN_CN` 强制覆盖。**2026-11-29 起还返回游客能力位** `guestEnabled`（总开关）、`guestUpgrade: ["email","phone"]`（游客可绑定成正式账号的通道）与 `guests`（游客能做什么，见下面「游客账号」一节） |
 
 ★ **客户端不得自行判断地区**：判据（国家库 + 上面两个强制开关）全在服务端，两边各判一次
 必然分叉，而且客户端那份还能被随便改。探测失败就退到最小集（邮箱 + 密码）。
@@ -2190,6 +2193,138 @@ openid 由服务端拿 AppKey 向 `graph.qq.com` 换取，客户端没有机会�
 
 ★ 老服务端没有这个端点（404）：App 一律按尽力而为处理，本机记录才是 UI 判据 —— 判否定
 （`termsAcceptedVersion` 缺省/空串 = 没同意过），别判相等（「后加字段判否定」那条铁则）。
+
+### 游客账号（2026-11-29，真实游客登录）
+
+App 启动页「以游客身份进入」：**设备键 → 服务端匿名账号**。回包与正式登录**同形**（`{ ok, token, user }`），App 不需要为游客写第二套登录流程；差别只在 `user.guest`（及 `guestExpiresAt`）。同一个 `_id` 的账号可以被「升级绑定」成正式账号，数据一条都不搬。
+
+| 方法 | 路径 | 鉴权 | body → 回包 |
+|---|---|---|---|
+| POST | `/api/auth/guest` | 无 | `{ guestKey, nickname? }` → `201`（新建）/ `200`（已有）`{ ok, created, token, user }`；user 带 `guest:true`、`guestExpiresAt`（ISO），`email` 恒为 `""` |
+| POST | `/api/auth/guest/upgrade/start` | 游客 token | `{ mode:"email"\|"phone", email?\|phone? }` → `{ ok, mode, cooldown }`（秒）；真的发邮件 / 短信验证码 |
+| POST | `/api/auth/guest/upgrade/verify` | 游客 token | `{ mode, email?\|phone?, code, username, password, displayName? }` → `{ ok, token, user }`；**同一个 `_id`**，`guest:false` |
+
+请求 / 回包示例：
+
+```jsonc
+// POST /api/auth/guest
+{ "guestKey": "3Q2-7k...（32B 随机串 base64url，设备本机生成）", "nickname": "小明" }
+
+// 201（第一次）/ 200（同一设备再次）
+{
+  "ok": true,
+  "created": true,
+  "token": "eyJhbGciOiJIUzI1NiIs...",
+  "user": {
+    "_id": "66f0c...", "username": "guest_9f3a1c2b7d4e", "uid": 834920117,
+    "email": "", "role": "user", "avatarUrl": "", "hasPassword": false,
+    "guest": true, "guestExpiresAt": "2027-02-27T10:00:00.000Z",
+    "termsAcceptedVersion": "", "ipRegion": null
+  }
+}
+```
+
+```jsonc
+// POST /api/auth/guest/upgrade/start（游客 token）
+{ "mode": "email", "email": "me@example.com" }
+// 200
+{ "ok": true, "mode": "email", "cooldown": 60 }
+
+// POST /api/auth/guest/upgrade/verify（游客 token）
+{ "mode": "email", "email": "me@example.com", "code": "123456",
+  "username": "tianbin", "password": "secret123", "displayName": "天彬" }
+// 200 —— user._id 与升级前完全相同，只是 guest:false；token 是新的一张
+{ "ok": true, "token": "eyJ...", "user": { "_id": "66f0c...", "username": "tianbin",
+  "email": "me@example.com", "guest": false, "guestExpiresAt": null, "hasPassword": true, ... } }
+```
+
+★ **字段名同义**：契约字段是 `guestKey`（App 设计文档 `docs/app-pivot-plan.md` §D3）；服务端同时接受 `deviceId` 作为同义字段（取到哪个算哪个）。长度 8~200 字符；缺失 / 过短 → `400 VALIDATION_ERROR`。
+
+★ **幂等**：同一 `guestKey` 永远对应同一个 `userId`（`User.guestKeyHash` 上的 sparse+unique 索引兜底，并发也只建一个）。每次调用顺带续期（默认 90 天滑动，`GUEST_TTL_DAYS`）；**过期后**同一设备键会建新账号（`created:true`），旧账号只摘掉设备键、数据保留（见下面「清理」），App 据此提示「旧游客数据已过期」。
+
+★ **库里不存明文设备键**：只存 `sha256(guestKey + GUEST_KEY_PEPPER)`（`guestKeyHash`）；限流桶名也用这个 hash，Redis / 日志里都没有凭据原文。pepper 缺省退回 `JWT_SECRET`（老部署不加新变量也能启动），生产建议单独配 `GUEST_KEY_PEPPER` 且**永不更换**（换了等于所有设备键失配，老游客全部变成新号）。
+
+★ **合成身份**：`username = guest_<hash12>`、`email = guest_<hash16>@guest.ideahub.local`、`displayName = 游客<4位>`。`User.username/email` 的 `required` 改成按模型级 flag 判断（`guest===true` 时放宽），游客落库前由 `pre("validate")` 钩子填合成值 —— 所以**正式用户的必填校验与线上唯一索引一寸没动**，老用户没有 `guest` 字段一律按正式账号（判否定）。
+
+★ **点数 / 券 / AI 额度在游客身份期间全是 0**（2026-11-29 主人口径：「不给券和 AI 额度」）：
+
+- 点数：游客建号时 `points: 0`，不写 signup 账本；升级成正式账号那一拍才补 `SIGNUP_GRANT_POINTS` 并写唯一一条 `signup` 分录（与注册同一个「唯一印钱口」）。
+- 游戏券：游客不懒发月度券（`gameTicket.ensureTickets` 的游客分支直接跳过），绕过闸直接问服务层也是 0；升级后第一次读 `GET /api/game/tickets` 才发当月 6 张。
+- AI 额度：游客**不建钱包**（`tokenWallet.ensureWallet` 建钱包那一发就是 welcomeTokens 的印钱口）；`GET /api/me/wallet` 对游客回 200 + `{ plan:0, addon:0, frozen:false }` 的只读快照、不落库。升级成正式账号后的第一次触达才发新人额度（welcome 170,000 + 当天 2,000）。
+
+★ **能力位**：`GET /api/auth/capabilities` 返回 `guestEnabled`、`guestUpgrade`，以及 `guests` —— 游客能做什么的机器可读版本，App 不硬编码：
+
+```jsonc
+"guests": {
+  "browse": true,        // 唯一允许的一类：视频流 / 作品详情 / 分区 / 评论读 / 搜索
+  "play": false,         // /api/game 全部（大厅 / 房间列表 / 观战 / 对局 / 券）→ 403
+  "write": false,        // 评论 / 点赞 / 关注 / 发布 / 私信 / 充值 / 上传…
+  "aiGenerate": false,   // /api/ark /api/tts /api/minimax /api/runway /api/asr、聊天 / 客服 / 老师里的生成类 → 403
+  "aiCredits": 0,        // AI token 额度：游客期间恒为 0（升级后才发）
+  "tickets": 0           // 游戏券：游客期间恒为 0（升级后才发当月 6 张）
+}
+```
+
+`GUEST_ACCOUNTS=off` 时 `guestEnabled:false`、`guestUpgrade:[]`，`POST /api/auth/guest` 回 `503 GUEST_ACCOUNTS_OFF`（已发出去的游客 token 不受影响，只是不再发新的）；`guests` 照旧返回（它描述「游客一旦存在会是什么能力」，不是开关）。
+
+★ **升级错误码**：
+
+| 状态 | code | 含义 |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | 缺参数 / 邮箱手机号格式不对 / 密码 < 6 / 用户名超长 / 验证码错 |
+| 400 | `NOT_GUEST` | 不是游客账号却调升级接口（正式用户误调，无需特殊处置） |
+| 409 | `ACCOUNT_TAKEN` | 目标邮箱 / 手机号已绑定**别的**账号 → App 给「登录老账号」入口（不做自动合并） |
+| 409 | `USERNAME_TAKEN` | 想用的用户名已占用 → 让用户换一个 |
+| 429 | `OTP_RESEND_COOLDOWN` | 发码冷却中（`details.retryAfter` 秒） |
+
+★ **升级语义**：原地改身份，**不新建 User、不迁移任何数据**（`_id` 不变，卡组 / 对局 / 通知 / 钱包都还在原账号下）；`tokenVersion++` 让旧游客 token 立刻 401，回包给新 token；`guestKeyHash` **保留** —— 同一台设备再用 `/api/auth/guest` 会拿回这个已升级的账号（`user.guest:false`），不会在旁边多开一个游客。升级必须验码（不验码的「直接绑邮箱/手机号」等于让别人替你占住一个身份：邮箱真正的主人以后注册不了、手机号主人会登录进你的账号）。`username` 必填（游客期间的 `guest_xxx` 只是占位，本仓没有改名接口）；`password ≥ 6`；`displayName` 可选（≤ 32 字符，不传就保留游客昵称）。合成邮箱（`*@guest.ideahub.local` / `*@no-email.ideahub.local`）不允许拿来绑定 —— 收不到码，也永远没法找回。
+
+★ **拦截（2026-11-29 主人口径：游客只能点手机入口浏览视频）**：统一回
+`403 { ok:false, code:"GUEST_FORBIDDEN", message:"…", details:{ bind:"/api/auth/guest/upgrade/start", feature:"game|ai|write" } }`
+（`message` 三类各一句；`feature` 给 App 选文案，`bind` 永远只指升级入口）。
+
+**① 游戏全拦**：`/api/game` **全部方法**（大厅 / 公开房列表 / 房间快照 / 观战 / 排队 / 对局 / 券）—— 连 `GET` 也 403，`feature:"game"`。「不可游玩」不能只拦写：能看大厅就等于能点进去。
+
+**② AI 生成拦**（只拦写请求，读端点照旧）：
+
+```
+/api/ark        /api/tts        /api/asr        /api/minimax        /api/runway
+/api/companion/chat   /api/support/chat   /api/arena/suggest
+/api/chat（会话的写；「整理记忆」会调模型）
+/api/tutor（TUTOR_ENABLED 时的全部写：建课 / 出题 / 试教 / 上课 / 整理 / 直传票；POST /referral 引流埋点除外）
+```
+
+`GET /api/ark/health`、`GET /api/tts/voices`、`/api/minimax/health`、`/api/runway/health`、任务与账单查询这类**读**都放行（App 开机的档位探测靠它们）。
+
+**③ 写操作拦**（`POST/PUT/PATCH/DELETE`）：
+
+```
+/api/ideas  /api/users  /api/messages  /api/groups  /api/workshop  /api/scenarios
+/api/personas  /api/bounties  /api/tag-rank  /api/memes  /api/live2d-models
+/api/voice-templates  /api/uploads  /api/speaking-style  /api/standpoint  /api/me/wallet
+/api/branch（发布作品 / 卡片 / 卡组 / 模板 / 评论 / 弹幕 / 点赞 / 回炉 …）
+/api/pay（下单 / 充值 / Play 兑换；渠道回调 /play/rtdn、/callback/:channel 除外）
+```
+
+（`ideas / scenarios / personas / workshop / speaking-style / standpoint` 里的 AI 生成端点也在这张名单里，一并被拦。）
+
+**刻意放行**（游客就是来刷视频的）：视频流 / 作品详情 / 分区 / 评论读 / 搜索 / 用户主页 / 通知 / 自己的资料（改昵称头像、注销、签协议）/ 举报与维权（`/api/branch/reports`、`/api/takedown`）/ 客服工单与反馈（安全出口，不烧模型）。公开写也放行：`POST /api/branch/videos/:id/play`（播放计数）、`POST /api/branch/assets/:kind/:key/view`（浏览计数）—— 都不需要账号。
+
+★ **限流**（游客是零成本注册，必须按 IP + 设备键两个维度）：
+
+| 接口 | 维度 | 默认 | env |
+|---|---|---|---|
+| `/api/auth/guest` | 同 IP | 30 次/小时 | `GUEST_RATE_IP_MAX` |
+| `/api/auth/guest` | 同设备键（hash） | 10 次/小时 | `GUEST_RATE_KEY_MAX` |
+| `/api/auth/guest/upgrade/start` | 同账号 | 10 次/小时 | `GUEST_UPGRADE_RATE_MAX` |
+| `/api/auth/guest/upgrade/verify` | 同账号 | 30 次/小时 | `GUEST_UPGRADE_VERIFY_MAX` |
+
+超限回 `429 RATE_LIMIT_EXCEEDED` + `Retry-After`（与全站限流同一实现，`middleware/rateLimit`）。
+
+★ **清理（先只标记，不删数据）**：`npm run mark:inactive-guests`（默认 dry-run，只统计；`-- --mark` 只写 `guestPurgeMarkedAt`）。
+判据：`guest:true` 且未升级、未注销，且最后活跃早于 `GUEST_PURGE_AFTER_DAYS`（默认 180 天）前；最后活跃优先 `guestLastSeenAt`（每次 `/api/auth/guest` 续期刷新），没有该字段时退回 `createdAt`。**不在这里删任何数据**：真删要牵出卡组 / 卡 / 通知 / 房间 / 钱包一串级联（`purgeUserCascade` 是唯一实现），阈值与找回策略需产品拍板；也**不要**给 User 加 Mongo TTL（只会删掉 User 文档，留下无主卡片/卡组，比不删更糟）。
+
+★ **老客户端 / 老数据**：`user` 多两个字段、`capabilities` 多两位都是增量，老 App 读不懂就忽略；老用户没有 `guest` 字段 = 正式账号；游客账号的 token 与正式 token 是同一套签名与校验，`requireAuth` / `optionalAuth` 只多了 `guest` 字段的 select（漏了它，游客闸会静默失效 —— 与 `banned` 同一个坑，见 `middleware/auth.js` 注释）。
 
 ## 老师人格（tutor：用自己的教材铸一位 AI 老师）
 

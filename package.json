@@ -15,6 +15,7 @@
     "backfill:template-duration": "node scripts/backfillTemplateRealDuration.js",
     "backfill:asset-urls": "node scripts/backfillAssetUrls.js",
     "seed:chat-scenarios": "node scripts/seedChatScenarioTemplates.js",
+    "mark:inactive-guests": "node scripts/markInactiveGuests.js",
     "test": "jest --runInBand"
   },
   "keywords": [],
