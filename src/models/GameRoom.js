@@ -51,6 +51,8 @@
 //     duel 的差别只在回合引擎那几处（不扣血 / 不淘汰 / 6 段 / 跳过事件）与多一份卡组。
 //   · `members[].deck`：卡组**元数据**（不含卡 id 清单，见下面 deckSchema 的 ★）。
 //     进房那一刻冻住（同一局里换卡组 = 换了一副牌，断线重连的手牌就重发不出来了）。
+//   · `members[].seatTable`（2026-11-29 补）：这一段摆好的桌面（卡 id + 段号 + 卡组指纹）。
+//     只给**本人**读：重连时用它把"摆到一半的桌面"补回来；观众 / 其他玩家读到 null。
 const mongoose = require("mongoose");
 const { MODES, MIN_CUSTOM_SEATS, MAX_SEATS } = require("../config/gameRoom");
 const { START_HP } = require("../config/gameRound");
@@ -58,9 +60,50 @@ const { START_HP } = require("../config/gameRound");
 const { gameDeckSchema } = require("./gameDeckSchema");
 
 /**
- * 玩家的卡组元数据（创意对对碰）—— schema 在 `models/gameDeckSchema.js`（与队列行共用一份，
+ * 玩家卡组元数据（创意对对碰）—— schema 在 `models/gameDeckSchema.js`（与队列行共用一份，
  * 里面写着「只存元数据、不存卡 id 清单、进房冻住」这三条 ★）。
  */
+
+/**
+ * 「这一段桌面」上的一条装备（duel，2026-11-29 补）。
+ * ★ 字段名与 App `duel/tableSnapshot.ts` 的 `DuelSeatSnapshot.items` 逐字一致
+ *   （`{ roleCardId, itemCardId }`）—— 改一处要同步另一处。
+ */
+const seatTableItemSchema = new mongoose.Schema(
+  {
+    roleCardId: { type: String, required: true },
+    itemCardId: { type: String, required: true },
+  },
+  { _id: false },
+);
+
+/**
+ * 一名玩家**当前这一段**的桌面快照（duel，2026-11-29 补，重连恢复桌面用）。
+ *
+ * ★ 形状（与 App `DuelSeatSnapshot` 同名同义）：`{ round, roles:[id|null ×4], scene, items[] }`。
+ *   `roles` 固定 4 格、null = 空位（位置本身是信息，见 config/gameDuel 文件头）。
+ * ★ 只存「摆上桌的那几张」：`hand` / `trash` 是 App 本机事实（服务端不抽牌），不在这里。
+ * ★ `deckId` / `deckHash` 是**写入那一刻成员卡组的指纹**，只在读的时候判「这一桌还是不是这一局
+ *   那一副卡」（卡组被换 / 认不出 → 整份回 null）。它们**不对外下发** —— 对外形状只有
+ *   round/roles/scene/items（见 services/gameRoom.service.seatTableViewOf）。
+ *   ★ 为什么不另开一格成员字段：它和桌面快照是同一个时刻的事实（一起写、一起判），
+ *   分开存迟早出现"桌子换了、指纹没换"，而那种漂不会报错。
+ * ★ 段号不符不删库：App 写下一段时会整份覆盖（服务端只认"等于当前段"的写入，见 gameRound）。
+ * ★ 经典房（`rules !== "duel"`）**完全不写这一格**（成员上连字段都没有，不给 `default`），
+ *   见 memberSchema 里 `seatTable` 的 ★。
+ */
+const seatTableSchema = new mongoose.Schema(
+  {
+    round: { type: Number, required: true, min: 1 },
+    roles: { type: [String], default: [] },
+    scene: { type: String, default: null },
+    items: { type: [seatTableItemSchema], default: [] },
+    deckId: { type: String, default: "" },
+    deckHash: { type: String, default: "" },
+  },
+  { _id: false },
+);
+
 /** 房间里的一个人。★ 只存 id：用户名 / 头像在**读**的时候现拼（见文件头「不存敏感信息」） */
 const memberSchema = new mongoose.Schema(
   {
@@ -84,6 +127,15 @@ const memberSchema = new mongoose.Schema(
      * （经典房间永远没有；duel 房开局前必须每人都有一份合法的，见 services/gameRoom.startRoom）。
      */
     deck: { type: gameDeckSchema, default: null },
+    /**
+     * 当前这一段的桌面快照（duel，2026-11-29 补）。
+     * ★ **经典房没有这一格**（不是 `null` —— 刻意不给 `default`）：`rules !== "duel"` 的房
+     *   完全不写这个字段，`tests/gameRoom.spec.js` 的「房间成员只有 id / ready / hp / deck /
+     *   joinedAt」反证钉着。没有这一格时读作空桌（`seatTableViewOf` 的 `!stored` 一支）。
+     * ★ **只给本人读**：房间 / 回合快照里只有"看的人自己"那份会下发，其他人 / 观众读 `null`
+     *   （与卡组同一条纪律；见两个 service 的 snapshotOf）。
+     */
+    seatTable: { type: seatTableSchema },
     joinedAt: { type: Date, default: Date.now },
   },
   { _id: false },

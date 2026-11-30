@@ -73,6 +73,30 @@ const CARD_IDS_MAX = 64;
 const HASH_MAX = 64;
 
 /**
+ * 「这一段桌面」（`seatTable`，2026-11-29 补）的形状常数。
+ *
+ * ★ 字段名与 App `src/studio/game/duel/tableSnapshot.ts` 的 `DuelSeatSnapshot` **逐字一致**
+ *   （`roles` / `scene` / `items` / `round`；道具项是 `{ roleCardId, itemCardId }` —— roleCardId =
+ *   挂道具的角色卡 id，itemCardId = 道具卡 id）。**改一处要同步另一处**：两端名字漂了不会报错，
+ *   只会让重连读出一张空桌。App 那边的快照还带 `hand` / `trash`：那两样是**本机事实**
+ *   （服务端不抽牌、也不知道手牌），服务端只存「摆上桌的那几张」，重连时手牌由 App 用
+ *   `roomCode + playerId + round` 当种子重发，桌面靠这份快照补回来。
+ *
+ * ★ 为什么服务端要存它：段末会清台，重连只能恢复段与手牌 —— 摆到一半的桌面会整片消失
+ *   （App `docs/duel-mode.md` §10.6 的 ⚠）。桌面是「这一段已经做了什么」的一部分，得跟段号一起存在
+ *   服务端，否则换设备 / 清数据之后这一桌卡就只能是空的。
+ *
+ * ★ `roles` 固定 4 格（App 的桌面就是 4 个角色位；null = 空位）：**用 4 格而不是"有几个算几个"**，
+ *   因为位置本身就是信息（三位角色空两格时，自动落位会把第 3 位的卡摆到第 1 位）。
+ *
+ * ★ `TABLE_ITEMS_MAX` = 4 角色 × 每角色 3 张（`ITEMS_PER_ROLE`）+ 4 格余量：duel 没有事件，
+ *   所以实际最多 12 张；留余量是给以后"事件加成一格"那种合法状态，超出的按坏请求拒 ——
+ *   这个字段是写在房间文档里的，不封顶就是一条能撑大文档的写路径（房间文档本来只有几十 KB）。
+ */
+const TABLE_ROLES = 4;
+const TABLE_ITEMS_MAX = 16;
+
+/**
  * 急停开关（`GAME_DUEL=off`）。
  * ★ 关着的时候：`POST /api/game/queue` / `POST /api/game/rooms` 收 `duel4`/`duel8` 一律
  *   503 `GAME_DUEL_OFF`，`/api/ark/health` 的 `gameDuel` 报 false、`gameRoomModes` 里也不列那两种。
@@ -294,6 +318,91 @@ function checkStoredDeck(deck) {
 }
 
 /**
+ * 解析「这一段桌面」的写入（**唯一入口**：`PUT /rounds/seat-table` 与交片体里的 `seatTable` 共用）。
+ *
+ * 形状（与 App `duel/tableSnapshot.ts` 的 `DuelSeatSnapshot` 逐字一致，见文件头）：
+ *   `{ round, roles: [string|null ×4], scene: string|null, items: [{ roleCardId, itemCardId }] }`
+ * `null` = **清空**（合法：段末清台之后重连应当看到一张空桌）。
+ *
+ * ★ 只做**形状与防呆上限**，不判"这张卡在不在我的卡组里"：服务端没有卡目录（见文件头），
+ *   卡 id 真不真、有没有被别的玩家拿走，只有 App 本机知道。整桌校验在 App `restoreDuelSeat`
+ *   （认不出的卡 → 整份不还原、保留重发的那一手牌）—— 服务端这边能判的是**段号**与**卡组指纹**，
+ *   判不了的不装样子。
+ * ★ 同一个 `{roleCardId, itemCardId}` 出现两次只留一条：接口是整份覆盖，重复项没有意义，
+ *   留着只会让读取方多算一次。
+ */
+function parseSeatTable(raw) {
+  if (raw === null) return { ok: true, seatTable: null };
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return issue("bad-shape", { message: "seatTable must be an object or null" });
+  }
+  // 段号是这次写入的**身份**：服务端拿它跟当前段比（不符 → 409 STALE_TABLE），
+  // 所以它必须是正整数；缺了它是坏请求，不是"上一次的"。
+  const round = raw.round;
+  if (!Number.isInteger(round) || round < 1) {
+    return issue("bad-round", { message: "seatTable.round must be a positive integer" });
+  }
+  const rolesRaw = raw.roles;
+  if (!Array.isArray(rolesRaw) || rolesRaw.length !== TABLE_ROLES) {
+    return issue("bad-roles", { message: `seatTable.roles must be an array of ${TABLE_ROLES} items (card id or null)` });
+  }
+  const roles = [];
+  for (const value of rolesRaw) {
+    // null / 缺 / 空串都算空位：整份覆盖时"这一格没有卡"有这三种写法，不该因此 400
+    if (value === null || value === undefined || value === "") {
+      roles.push(null);
+      continue;
+    }
+    if (typeof value !== "string") {
+      return issue("bad-roles", { message: "seatTable.roles items must be card ids or null" });
+    }
+    const cardId = value.trim();
+    if (!cardId || Array.from(cardId).length > CARD_ID_MAX) {
+      return issue("bad-roles", { message: `seatTable.roles card ids must be 1~${CARD_ID_MAX} characters` });
+    }
+    roles.push(cardId);
+  }
+  let scene = null;
+  if (raw.scene !== null && raw.scene !== undefined && raw.scene !== "") {
+    if (typeof raw.scene !== "string") {
+      return issue("bad-scene", { message: "seatTable.scene must be a card id or null" });
+    }
+    const cardId = raw.scene.trim();
+    if (!cardId || Array.from(cardId).length > CARD_ID_MAX) {
+      return issue("bad-scene", { message: `seatTable.scene must be 1~${CARD_ID_MAX} characters` });
+    }
+    scene = cardId;
+  }
+  const itemsRaw = raw.items === undefined || raw.items === null ? [] : raw.items;
+  if (!Array.isArray(itemsRaw)) return issue("bad-items", { message: "seatTable.items must be an array" });
+  if (itemsRaw.length > TABLE_ITEMS_MAX) {
+    return issue("too-many-items", { limit: TABLE_ITEMS_MAX, actual: itemsRaw.length });
+  }
+  const items = [];
+  const seen = new Set();
+  for (const entry of itemsRaw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      return issue("bad-items", { message: "seatTable.items entries must be { roleCardId, itemCardId }" });
+    }
+    const roleCardId = typeof entry.roleCardId === "string" ? entry.roleCardId.trim() : "";
+    const itemCardId = typeof entry.itemCardId === "string" ? entry.itemCardId.trim() : "";
+    if (
+      !roleCardId ||
+      !itemCardId ||
+      Array.from(roleCardId).length > CARD_ID_MAX ||
+      Array.from(itemCardId).length > CARD_ID_MAX
+    ) {
+      return issue("bad-items", { message: `seatTable.items ids must be 1~${CARD_ID_MAX} characters` });
+    }
+    const key = `${roleCardId}\n${itemCardId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push({ roleCardId, itemCardId });
+  }
+  return { ok: true, seatTable: { round, roles, scene, items } };
+}
+
+/**
  * 累计段分榜（一局的排名）：把每段的 `PhaseScoreEntry` 按 playerId 累加。
  * ★ 与 App `scoring.matchLeaderboardOf` **同一条**：总分 → 票数 → 赞数 → playerId 定序，
  *   名次是**竞赛排名**（同分同名次）。服务端只拿它算胜者，不把整份榜下发（App 自己有一份）。
@@ -357,6 +466,8 @@ module.exports = {
   CARD_ID_MAX,
   CARD_IDS_MAX,
   HASH_MAX,
+  TABLE_ROLES,
+  TABLE_ITEMS_MAX,
   enabled,
   kindOf,
   deckHashOf,
@@ -365,6 +476,7 @@ module.exports = {
   cardListIssuesOf,
   parseDeck,
   checkStoredDeck,
+  parseSeatTable,
   cumulativeRowsOf,
   winnersOf,
 };

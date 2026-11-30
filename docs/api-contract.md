@@ -3737,7 +3737,7 @@ app 那份是【报价】（按下按钮前给用户看的），server 这份是
 
 | 集合 | 键 | 说明 |
 |---|---|---|
-| `gamerooms` | `code` **唯一** / `status + lastSeenAt` / `members.userId` / `visibility + status + createdAt` | 一间房：`code`（6 位房号）、`mode`（`match4` / `match8` / `duel4` / `duel8` / `custom`）、`rules`（`classic` / `duel`，2026-11-29；建房时由模式钉下、缺省 classic）、`seats`、`hostId`、`status`（`waiting` / `playing` / `over`；`closed` 是历史遗留值、今天没有写入方）、`members[{ userId, ready, hp, deck, joinedAt }]`（**数组顺序就是座位顺序**，`seat` 是派生量、不落库；`hp` 开局 100、0 = 淘汰；`deck` 是创意对对碰的卡组元数据，经典房恒 null —— 见「工坊对局：创意对对碰」）、`rounds[]`（回合历史，见下一节）、`winners[]` / `finishedAt`（打完一局时由 `next` 落库）、`origin`（`create` / `match`）、`visibility`（`public` / `private`，**缺省 private**，2026-11-24）、`spectators[{ userId, joinedAt }]`（观众席，最多 20，2026-11-24）、`startedAt`、`lastSeenAt` |
+| `gamerooms` | `code` **唯一** / `status + lastSeenAt` / `members.userId` / `visibility + status + createdAt` | 一间房：`code`（6 位房号）、`mode`（`match4` / `match8` / `duel4` / `duel8` / `custom`）、`rules`（`classic` / `duel`，2026-11-29；建房时由模式钉下、缺省 classic）、`seats`、`hostId`、`status`（`waiting` / `playing` / `over`；`closed` 是历史遗留值、今天没有写入方）、`members[{ userId, ready, hp, deck, seatTable, joinedAt }]`（**数组顺序就是座位顺序**，`seat` 是派生量、不落库；`hp` 开局 100、0 = 淘汰；`deck` 是创意对对碰的卡组元数据，经典房恒 null；`seatTable` 是本人**当前这一段**的桌面快照（2026-11-29；**只有 duel 房写这一格**，经典房成员文档里没有它 —— 见「工坊对局：创意对对碰」的段内桌面快照一节）、`rounds[]`（回合历史，见下一节）、`winners[]` / `finishedAt`（打完一局时由 `next` 落库）、`origin`（`create` / `match`）、`visibility`（`public` / `private`，**缺省 private**，2026-11-24）、`spectators[{ userId, joinedAt }]`（观众席，最多 20，2026-11-24）、`startedAt`、`lastSeenAt` |
 | `gamequeues` | `userId` **唯一** / `mode + status + enqueuedAt` / `status + lastSeenAt` | 一行 = 一个人（**同时只能在一个池子里**）。`status`（`waiting` / `matched`）、`deck`（duel 排队时带上来的卡组元数据，撮合时搬进 `members[].deck`）、`enqueuedAt`（排队顺序，**续队不动它**）、`lastSeenAt`（心跳）、`matchedAt` / `roomId` / `code`（撮合成功之后才有） |
 
 ★ **不存敏感信息**：两张表里只有 ObjectId。用户名 / 头像在读快照时按 `members.userId` 现拼（一次 `$in`），
@@ -4097,6 +4097,7 @@ waiting ──(房主 start：人数达标 + 全员 ready)──▶ playing ─�
 | **读** ③ | `GET /api/game/rooms/:code/rounds/history` | ✅ 可读 |
 | **读** ④ | `GET /api/game/rooms/:code/stream`（SSE） | ✅ 可连（建连即 `snapshot`） |
 | **写** | `rounds/entries`（交片） | ❌ 403 `SPECTATOR_NOT_ALLOWED` |
+| **写** | `rounds/seat-table`（写本人这一段的桌面，duel） | ❌ 403 `SPECTATOR_NOT_ALLOWED` |
 | **写** | `rounds/like`（点赞） | ❌ 403 `SPECTATOR_NOT_ALLOWED` |
 | **写** | `rounds/vote`（投票） | ❌ 403 `SPECTATOR_NOT_ALLOWED` |
 | **写** | `rounds/phase`（推进阶段） | ❌ 403 `SPECTATOR_NOT_ALLOWED` |
@@ -4196,6 +4197,7 @@ leave 分开 / 过期级联 / 观众读不续命 / 读写权限矩阵 / 观众�
 |---|---|---|---|
 | POST | `/api/game/rooms/:code/rounds/start` | **仅房主** | 开第 1 回合（房间 `playing` 且还没有回合）→ 回合快照 |
 | POST | `/api/game/rooms/:code/rounds/entries` | 房间成员 | 交片（一人一条、重复覆盖；只在 `creating`）→ 回合快照 |
+| PUT | `/api/game/rooms/:code/rounds/seat-table` | 房间成员（duel） | 写**本人这一段**的桌面快照（整份覆盖；段号不符 409 `STALE_TABLE`）→ `{ round, seatTable }`（2026-11-29，见「工坊对局：创意对对碰」） |
 | GET | `/api/game/rooms/:code/rounds/current` | 房间成员 / **观众**（2026-11-24） | 当前回合快照（展映 / 投票屏轮询；**成员**读续命，观众读不续命） |
 | GET | `/api/game/rooms/:code/rounds/history` | 房间成员 / **观众**（2026-11-24） | 历史回合 + 战绩（**全部**回合、按 round 升序；只读，见「历史回合与战绩」） |
 | POST | `/api/game/rooms/:code/rounds/phase` | **仅房主** | `{ phase: "screening" \| "voting" }` 推进阶段 |
@@ -4206,14 +4208,15 @@ leave 分开 / 过期级联 / 观众读不续命 / 读写权限矩阵 / 观众�
 | POST | `/api/game/rooms/:code/rounds/events/choice` | 房间成员 | `{ optionId }` 记下我的选择（幂等，第一选作数）→ `{ myChoice, allChosen }` |
 | POST | `/api/game/rooms/:code/rounds/next` | **仅房主** | 回合 +1、`creating`；保留历史回合；到胜者名额 → 落库 `over` + 409 `GAME_OVER` |
 
-★ **观众**（2026-11-24）：上表的写端点（start / entries / phase / like / vote / settle / next /
+★ **观众**（2026-11-24）：上表的写端点（start / entries / seat-table / phase / like / vote / settle / next /
 events/choice）对观众一律 **403 `SPECTATOR_NOT_ALLOWED`**（判据只有 `gameRoom.service.spectatorWriteDenial`
 一处，完整矩阵见「工坊对局：公开房列表与观战」）。读端点里只有 `current` / `history` 对观众开放；
 `GET rounds/events` **不在**观众可读范围（照旧 409 `NOT_IN_ROOM`）。观众不参与
 `allSubmitted` / `likesPending` / `votesPending` 的计数（那三处只数 `members`）。
 
 **交片请求体**：`{ prompt: string, cardNames?: string[], roles?: number, items?: number,
-videoUrl?: string, posterUrl?: string, placeholder?: boolean, modelTier?: string }`
+videoUrl?: string, posterUrl?: string, placeholder?: boolean, modelTier?: string,
+seatTable?: object | null }`
 - `prompt` 必填、按**码点数** ≤ 80（与 App `PROMPT_BASE_MAX` 对齐；空 / 超长 400）；
 - `cardNames` 最多 20 个、每个 1~64 字（空数组 = 空镜，照样能交）；
 - **`roles` / `items`（2026-11-28，联机计分链的两个输入）**：这一段**实际点名使用的人物卡数 /
@@ -4229,6 +4232,9 @@ videoUrl?: string, posterUrl?: string, placeholder?: boolean, modelTier?: string
 - `placeholder` 只认布尔；`modelTier` ≤ 32 字（`draft` / `hd` / `cinema`，不在这里枚举 —— 档位表在 App）。
 - ★ **`entryId` 不是请求字段**（发了会被忽略）：它由服务端在首次交片时生成，
   重复提交**保持不变**（2026-11-24；举报 `game-entry` 的 targetId 认它，见「举报 · 对局里的两类对象」）。
+- **`seatTable`（duel，2026-11-29，可选）**：这一段摆好的桌面，与交片**同一次原子写**；
+  形状 / 段号 / 只给本人见「工坊对局：创意对对碰」的「段内桌面快照」。经典房**整份忽略**
+  （形状坏了也不 400 —— 新玩法的字段不该把老玩法挡在门外）。
 
 **回合快照（`GET .../rounds/current` 与交片 / 点赞 / 投票 / 阶段推进的回包，同一个形状）**：
 
@@ -4246,6 +4252,9 @@ videoUrl?: string, posterUrl?: string, placeholder?: boolean, modelTier?: string
   （回包里没有 `likedBy` / `votedBy` 名单）。
 - `likesPending` / `votesPending` 是还差几个人的**数字**（不是名单），与 App `roundViewOf.pending` 同口径。
 - `deadlineAt` 今天**不发**：没有超时自动推进（见下「还没做」）。
+- **duel 房多一点**（2026-11-29）：`rules` / `maxRounds` / `segmentSeconds` / `deck`（**我自己**这一局的
+  卡组）/ `seatTable`（**我自己**这一段的桌面快照）；观众 / 其他人读不到别人的 `deck` 与 `seatTable`。
+  经典房**一个都不出现**（形状逐字不变）。详见「工坊对局：创意对对碰」。
 
 **阶段规则**：
 - `creating → screening`：房主点，且**全员已交片**；否则 409 `NOT_ALL_SUBMITTED`（带 `waitingOn` / `count` / `need`）。
@@ -4808,18 +4817,55 @@ duel 分支只改这几处：
 4. **跳过事件回合**：duel 房没有事件 —— `GET /api/game/rooms/:code/rounds/events` 与
    `POST .../events/choice` 一律 `404 NO_EVENT`（带 `reason: "duel"`、`eventRounds: []`），
    与"这一回合没有题"是同一个码，不另编一个。
-5. **快照补两格**（重连用）：`GET .../rounds/current` 与房间快照新增长/已有字段见上；
+5. **快照补字段**（重连用）：`GET .../rounds/current` 与房间快照新增长/已有字段见上；
    回合快照 `rounds/current` 另加 `rules` / `maxRounds` / `segmentSeconds` / **`deck`**
-   （**我自己**这一局用的卡组；观众读不到别人的卡组，经典局恒 `null`）。
+   （**我自己**这一局用的卡组；观众读不到别人的卡组，经典局恒 `null`）与 **`seatTable`**
+   （**我自己**这一段的桌面，见下「段内桌面快照」）。
 6. **历史 / 回放**（`GET .../rounds/history`）：`room` 里多 `rules` / `maxRounds`；
    `summary.perPlayer[].hp` 在 duel 里是 `null`，并多一格 `deck`（那一局用的卡组元数据）；
    每个已结算回合的 `settlement` 与 settle 回包同形（没有 damage / hp / eliminated）。
 
 **断线重连**（`roomCode + playerId + round`）：服务端不抽牌（卡是本机事实），它只把**重发这一段**
-需要的三样给全 —— `GET /api/game/rooms/:code` 的 `currentRound` / `roundsPlayed` /
-`members[].deck`，以及 `GET .../rounds/current` 的 `round` / `phase` / `deck`。
+需要的四样给全 —— `GET /api/game/rooms/:code` 的 `currentRound` / `roundsPlayed` /
+`members[].deck` / `seatTable`，以及 `GET .../rounds/current` 的 `round` / `phase` / `deck` / `seatTable`。
 App 用 `roomCode + playerId + round` 当随机种子 + 这份卡组，就能把同一段的 5 张手牌原样重发；
-累计榜读 `phaseScores`。卡组冻住保证重连前后是同一副牌。
+累计榜读 `phaseScores`。卡组冻住保证重连前后是同一副牌；桌面靠 `seatTable` 补回来（见下一节）。
+
+### 段内桌面快照（`seatTable`，2026-11-29 补）
+
+**为什么服务端要存它**：duel 的牌桌是**本机事实**，段末会清台；而重连（app 仓
+`docs/duel-mode.md` §10.6）只按 `roomCode + playerId + round` 重放「段 + 手牌」，摆到一半的
+桌面会整片消失（§12 记的第 ② 件）。所以 App 在段内每次摆 / 拆卡把**整桌现状**交上来，
+服务端按「**本人、当前段**」存一份，重连时随房间快照与回合快照一起回给他本人。
+
+```jsonc
+// GET /api/game/rooms/:code 的 room.seatTable 与 GET .../rounds/current 的 seatTable 是同一份
+"seatTable": {
+  "round": 2,
+  "roles": ["ch-2", "ch-0", null, null],
+  "scene": "sc-0",
+  "items": [ { "roleCardId": "ch-2", "itemCardId": "pr-25" } ]
+}
+```
+
+- 四个字段与 App `src/studio/game/duel/tableSnapshot.ts` 的 `DuelSeatSnapshot` **一致，
+  改一处要同步**：`roles` 固定 **4** 格（`(string | null)[]`，空位是 `null` **不是空串**）、
+  `scene` 是 `string | null`、道具项是 `{ roleCardId, itemCardId }`（`roleCardId` = 挂道具的
+  那张角色卡、`itemCardId` = 道具卡）。`hand` / `trash` 是 App 本机事实（服务端不抽牌），**不存**。
+- **写入两条路**：`PUT /api/game/rooms/:code/rounds/seat-table`、以及 `POST .../rounds/entries`
+  请求体里可选的 `seatTable`（与交片**同一次原子写**）。都是**整份覆盖**（不是增量：并发下增量
+  会拼出没有对应状态的桌子）；`null` = 清空（合法，段末清台之后就是这一份）。
+- **段号校验**：`seatTable.round` 必须等于**当前段**，否则 `409 STALE_TABLE`（旧桌面不许盖新段；
+  交片那一发**整发拒**，交片也不落库）。读的时候段号对不上也回 `null`（见下）。
+- **只给本人**：房间快照 / 回合快照里只有「看的人自己」这一格有值；其他成员 / 观众读到 `null`。
+- **回 `null` 的四种情况**（都**不报错**，App 拿重发的这一手牌开一张空桌降级）：没存过 / 被清空；
+  段号不是当前段；成员卡组认不出（开局前没卡组 / 卡组指纹与写入那一刻不同）；落库形状坏了。
+  「这张卡在不在卡组里」服务端判不了（没有卡目录），那一层在 App `restoreDuelSeat`。
+- **duel 专属**：`rules !== "duel"` 的经典房**完全不写不读** —— 交片体里的 `seatTable` 整份忽略、
+  房间 / 回合快照里**连这个键都不出现**、写端点回 `409 NOT_DUEL`。
+- **失败**：坏形状 `400 BAD_SEAT_TABLE`（带 `reason`：`bad-shape` / `bad-round` / `bad-roles` /
+  `bad-scene` / `bad-items` / `too-many-items`）；写端点其余错误码见路由注释。
+  `PUT` 回包 `{ ok, round, seatTable }`（`seatTable` = 落库那一份的对外形状；清空时 `null`）。
 
 **券**：与经典**同一套**（`gameTickets`）。出片那一发照旧 `payWithTicket`（请求头 `X-Game-Ticket: 1`
 或请求体 `payWithTicket: true`），扣 1 张券 / 不扣 token；**没有"对对碰券"**这种东西，
@@ -4842,6 +4888,7 @@ App 用 `roomCode + playerId + round` 当随机种子 + 这份卡组，就能把
   卡组已经在**成员**上（开局校验过、快照回显），交片再带一份就是同一件事的第二处真相。
   App 要展示"这一段谁用的哪套卡组"读 `rounds/current` 之外的历史 `summary.perPlayer[].deck`。
 - 服务端**不抽牌**、不存手牌 / 废纸篓：那是本机状态（同一份 `drawDuelDraft` 在 App 里）。
+  桌面摆位（`seatTable`）2026-11-29 已存（见上一节），手牌 / 废纸篓仍然不存。
 - duel 的历史 / 回放没有独立的存储：与经典一样内嵌在房间文档的 `rounds[]` 里（房间过期即没）。
 
 ### 测试
@@ -4852,6 +4899,14 @@ App 用 `roomCode + playerId + round` 当随机种子 + 这份卡组，就能把
 不扣血 / 不淘汰 / 第 6 段后 `GAME_OVER` + 胜者）；事件在 duel 里 `NO_EVENT`、经典同一时刻有题；
 经典局照旧扣血（2 人局 5 / 10）与事件；重连三样字段与观众读不到卡组；duel 局里带券出片扣 1 张券、
 不扣 token、无 duel 专属券配置；`gameDuel` 能力位与 `GAME_DUEL=off`（含存量局照旧）。
+
+`server/tests/gameDuelSeatTable.spec.js`（29 条，2026-11-29 补）：写入 → 回包 / `rounds/current` /
+房间快照三处一致（`null` 槽位落库仍是 `null`、不下发内部卡组指纹）；交片体里的 `seatTable`
+与交片同一次写入、不带的那一发不碰；旧段号两条路都 `409 STALE_TABLE` 且整发拒；翻段后旧桌面
+读回 `null`（200）新段写入照常；其他成员 / 观众 / 路人读不到；经典房**没有这个键**、PUT
+`409 NOT_DUEL`、交片体里带坏形状也照常交片；`null` 清空（两条路）；14 种坏形状 `400
+BAD_SEAT_TABLE` + `reason` 且库里不动；卡组指纹漂了 / 存量脏数据回 `null` 不 500；没开回合时 PUT
+`404 ROUND_NOT_FOUND`。
 
 
 ## 客户端接入约定
