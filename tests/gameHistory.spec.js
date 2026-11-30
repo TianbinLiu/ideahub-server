@@ -207,7 +207,8 @@ describe("形状与排序：成员可读、全部回合、按 round 升序、set
 
     // 顶层就是这四块（不多不少：客户端按这个形状解析）
     expect(Object.keys(res.body).sort()).toEqual(["ok", "room", "rounds", "summary"]);
-    expect(res.body.room).toEqual({ code, state: "playing", winners: null, finishedAt: null });
+    // ★ 2026-11-29 起 room 多了 rules / maxRounds（创意对对碰）：经典房是 classic / null
+    expect(res.body.room).toEqual({ code, state: "playing", rules: "classic", maxRounds: null, winners: null, finishedAt: null });
 
     // 库里是 round3 → round1 → round2，端点按 round 升序
     expect(res.body.rounds.map((round) => round.round)).toEqual([1, 2, 3]);

@@ -91,6 +91,8 @@ const gameRoomBus = require("../services/gameRoomBus");
 // 工坊对局回合引擎（只读总开关，能力位用；见 /health 的注释）
 const gameRound = require("../config/gameRound");
 const gameEvent = require("../config/gameEvent");
+// 创意对对碰（2026-11-29）：规则表 + `GAME_DUEL` 急停；能力位 gameDuel 问它
+const gameDuel = require("../config/gameDuel");
 // 历史回合 / 战绩读取（只读总开关，能力位用；见 /health 的注释）
 const gameHistory = require("../config/gameHistory");
 const { payWithTicket } = require("../middleware/gameTicket");
@@ -270,7 +272,9 @@ router.get("/health", (_req, res) => {
     gameTicketUnlocksMedia: gameTicket.enabled(),
     // 工坊对局的房间与匹配（2026-11-23）：能力位见上面那一段注释
     gameRooms: gameRoom.enabled(),
-    gameRoomModes: gameRoom.enabled() ? gameRoom.MODES.slice() : [],
+    // ★ 2026-11-29 起是 config.enabledModes()：`GAME_DUEL=off` 时 duel4 / duel8 不列（App 照它摆键，
+    //   列出来就会摆出一个点了 503 的入口）。老 App 不读这个数组，不受影响。
+    gameRoomModes: gameRoom.enabled() ? gameRoom.enabledModes() : [],
     gameRoomMaxSeats: gameRoom.MAX_SEATS,
     // SSE 推送（2026-11-23）：有 /api/game/rooms/:code/stream
     gameRoomStream: gameRoom.enabled(),
@@ -288,6 +292,15 @@ router.get("/health", (_req, res) => {
     gamePublicRooms: gameRoom.enabled() && gameRoom.publicRoomsEnabled(),
     // 观战（2026-11-24）：有 POST /api/game/rooms/:code/spectate[/leave]；GAME_SPECTATORS=off 急停时 false
     gameSpectators: gameRoom.enabled() && gameRoom.spectatorsEnabled(),
+    /**
+     * 创意对对碰（duel，2026-11-29）：这台服务器有 `duel4` / `duel8` 两个匹配队列、
+     * 认 `deck` 元数据（8 个 BAD_DECK 原因码）、回合引擎按 `rules: "duel"` 走 6 段
+     * （不扣血 / 不淘汰 / 跳过事件）。
+     * ★ 判据 = 房间 + 回合引擎 + 本玩法自己的急停（`GAME_DUEL=off`）。三者任一关着都是 false。
+     * ★ 读不到这一位 = 老服务端：App 首屏按「经典那套口径」藏「创意对对碰」入口 / 显示「AI 对战」，
+     *   而不是先摆出来再吃一个 400 BAD_MODE（与 gameRooms / gameRounds 同一条纪律：拿不准就藏）。
+     */
+    gameDuel: gameRoom.enabled() && gameRound.enabled() && gameDuel.enabled(),
   });
 });
 

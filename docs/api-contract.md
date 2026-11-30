@@ -3737,8 +3737,8 @@ app 那份是【报价】（按下按钮前给用户看的），server 这份是
 
 | 集合 | 键 | 说明 |
 |---|---|---|
-| `gamerooms` | `code` **唯一** / `status + lastSeenAt` / `members.userId` / `visibility + status + createdAt` | 一间房：`code`（6 位房号）、`mode`（`match4` / `match8` / `custom`）、`seats`、`hostId`、`status`（`waiting` / `playing` / `over`；`closed` 是历史遗留值、今天没有写入方）、`members[{ userId, ready, hp, joinedAt }]`（**数组顺序就是座位顺序**，`seat` 是派生量、不落库；`hp` 开局 100、0 = 淘汰）、`rounds[]`（回合历史，见下一节）、`winners[]` / `finishedAt`（打完一局时由 `next` 落库）、`origin`（`create` / `match`）、`visibility`（`public` / `private`，**缺省 private**，2026-11-24）、`spectators[{ userId, joinedAt }]`（观众席，最多 20，2026-11-24）、`startedAt`、`lastSeenAt` |
-| `gamequeues` | `userId` **唯一** / `mode + status + enqueuedAt` / `status + lastSeenAt` | 一行 = 一个人（**同时只能在一个池子里**）。`status`（`waiting` / `matched`）、`enqueuedAt`（排队顺序，**续队不动它**）、`lastSeenAt`（心跳）、`matchedAt` / `roomId` / `code`（撮合成功之后才有） |
+| `gamerooms` | `code` **唯一** / `status + lastSeenAt` / `members.userId` / `visibility + status + createdAt` | 一间房：`code`（6 位房号）、`mode`（`match4` / `match8` / `duel4` / `duel8` / `custom`）、`rules`（`classic` / `duel`，2026-11-29；建房时由模式钉下、缺省 classic）、`seats`、`hostId`、`status`（`waiting` / `playing` / `over`；`closed` 是历史遗留值、今天没有写入方）、`members[{ userId, ready, hp, deck, joinedAt }]`（**数组顺序就是座位顺序**，`seat` 是派生量、不落库；`hp` 开局 100、0 = 淘汰；`deck` 是创意对对碰的卡组元数据，经典房恒 null —— 见「工坊对局：创意对对碰」）、`rounds[]`（回合历史，见下一节）、`winners[]` / `finishedAt`（打完一局时由 `next` 落库）、`origin`（`create` / `match`）、`visibility`（`public` / `private`，**缺省 private**，2026-11-24）、`spectators[{ userId, joinedAt }]`（观众席，最多 20，2026-11-24）、`startedAt`、`lastSeenAt` |
+| `gamequeues` | `userId` **唯一** / `mode + status + enqueuedAt` / `status + lastSeenAt` | 一行 = 一个人（**同时只能在一个池子里**）。`status`（`waiting` / `matched`）、`deck`（duel 排队时带上来的卡组元数据，撮合时搬进 `members[].deck`）、`enqueuedAt`（排队顺序，**续队不动它**）、`lastSeenAt`（心跳）、`matchedAt` / `roomId` / `code`（撮合成功之后才有） |
 
 ★ **不存敏感信息**：两张表里只有 ObjectId。用户名 / 头像在读快照时按 `members.userId` 现拼（一次 `$in`），
 所以改昵称后队友屏幕上立刻是新名字，删号之后也不留副本。
@@ -3754,19 +3754,19 @@ app 那份是【报价】（按下按钮前给用户看的），server 这份是
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
-| POST | `/api/game/rooms` | 登录 | 建房 `{ mode, seats?, visibility? }` → **201** `{ ok, room }`（`visibility` 缺省 `private`） |
+| POST | `/api/game/rooms` | 登录 | 建房 `{ mode, seats?, visibility?, deck? }` → **201** `{ ok, room }`（`visibility` 缺省 `private`；`deck` 是创意对对碰的卡组：`duel4` / `duel8` 必填，经典房忽略） |
 | GET | `/api/game/rooms` | 登录 | **公开房列表**（2026-11-24）：`?visibility=public&state=waiting&mode=&page=1&limit=20` → 见「工坊对局：公开房列表与观战」 |
-| POST | `/api/game/rooms/join` | 登录 | 进房 `{ code }` → `{ ok, room }` |
+| POST | `/api/game/rooms/join` | 登录 | 进房 `{ code, deck? }` → `{ ok, room }`（duel 房 `deck` 必填，经典房忽略） |
 | GET | `/api/game/rooms/:code` | 登录 | 快照 → `{ ok, room }`（任何登录用户都能看：邀请链接要先能预览；**观众也可读**） |
 | GET | `/api/game/rooms/:code/stream` | 登录（`Authorization: Bearer` 或 `?token=`） | **SSE 推送**：建连即 `snapshot`，之后 `update` / `ping` / `error` / `end`（见「工坊对局：推送（SSE）」；**观众也可连**） |
 | POST | `/api/game/rooms/:code/leave` | 登录 | 退房（**玩家**的离开）→ `{ ok, left, closed, code, roomId, hostId, hostTransferred, room }` |
 | POST | `/api/game/rooms/:code/spectate` | 登录 | **观战**进观众席（2026-11-24）：不占座、上限 20 → 见「工坊对局：公开房列表与观战」 |
 | POST | `/api/game/rooms/:code/spectate/leave` | 登录 | **出观众席**（与玩家 leave 分开：只拉 `spectators`，不碰 `members`） |
-| POST | `/api/game/rooms/:code/ready` | 登录 | 准备 `{ ready: true\|false }` → `{ ok, room }` |
-| POST | `/api/game/rooms/:code/start` | **仅房主** | 开局 → `{ ok, room }`（`room.status` = `playing`） |
+| POST | `/api/game/rooms/:code/ready` | 登录 | 准备 `{ ready: true\|false, deck? }` → `{ ok, room }`（换一套卡组 → 409 `DECK_LOCKED`） |
+| POST | `/api/game/rooms/:code/start` | **仅房主** | 开局 → `{ ok, room }`（`room.status` = `playing`；duel 房全员卡组不合法 → 400 `BAD_DECK`） |
 | POST | `/api/game/rooms/:code/kick` | **仅房主** | 踢人 `{ userId }` → `{ ok, kicked, room }` |
-| POST | `/api/game/queue` | 登录 | 进队 / 续队 `{ mode: "match4"\|"match8" }` → 见下 |
-| GET | `/api/game/queue` | 登录 | 我的排队状态 + 两个池子 |
+| POST | `/api/game/queue` | 登录 | 进队 / 续队 `{ mode: "match4"\|"match8"\|"duel4"\|"duel8", deck? }` → 见下（duel 模式 `deck` 必填） |
+| GET | `/api/game/queue` | 登录 | 我的排队状态 + 两个池子（`pools` 里没开的模式不列） |
 | DELETE | `/api/game/queue` | 登录 | 离队 → `{ ok, left }`（幂等：本来没排也回 200，`left:false`） |
 
 **建房的座位规则**（不静默忽略任何参数）：
@@ -3775,23 +3775,32 @@ app 那份是【报价】（按下按钮前给用户看的），server 这份是
 |---|---|---|
 | `match4` | **固定 4**（带了别的数 → 400 `SEATS_LOCKED`） | 4 |
 | `match8` | **固定 8**（同上） | 8 |
+| `duel4` | **固定 4**（同上） | 4 |
+| `duel8` | **固定 8**（同上） | 8 |
 | `custom` | **必填** 2~8 的整数（缺 / 越界 → 400 `BAD_SEATS`） | **2**（不看选了几座：8 座的房 2 个人也能先玩） |
 
 **房间快照（唯一的对外形状）**：
 
 ```json
 { "ok": true, "room": {
-  "code": "K7M2QX", "roomId": "…", "mode": "custom", "seats": 8,
+  "code": "K7M2QX", "roomId": "…", "mode": "custom", "rules": "classic",
+  "maxRounds": null, "segmentSeconds": null, "seats": 8,
   "status": "waiting", "state": "waiting",
   "origin": "create", "visibility": "public", "hostId": "…", "requiredPlayers": 2, "memberCount": 3,
+  "currentRound": null, "roundsPlayed": 0,
   "spectators": { "count": 1 },
   "members": [{ "userId": "…", "username": "…", "avatarUrl": null, "seat": 0,
-                "ready": true, "hp": 100, "isHost": true, "joinedAt": "2026-11-23T…" }],
+                "ready": true, "hp": 100, "deck": null, "isHost": true, "joinedAt": "2026-11-23T…" }],
   "canStart": false, "startBlockedBy": "not-all-ready",
   "winners": null, "finishedAt": null,
   "createdAt": "…", "updatedAt": "…", "startedAt": null, "lastSeenAt": "…", "expiresAt": "…"
 } }
 ```
+
+- `rules` / `maxRounds` / `segmentSeconds` / `currentRound` / `roundsPlayed` / `members[].deck` 是
+  **2026-11-29 的加字段**（创意对对碰）：经典房是 `classic` / `null` / `null` / … / `deck: null`；
+  duel 房是 `duel` / `6` / `10` / `{round,phase}` / 已开回合数 / 卡组元数据，且 `members[].hp` 恒 `null`
+  （没有 HP）。逐字段见「工坊对局：创意对对碰」。
 
 - `state` 是 App 认的三态：`waiting` / `playing` / `over`（`status` 保留给老包，含历史遗留的 `closed`；
   `closed` 在 `state` 里归到 `over`）。**判结束只看 `state`**，不要拿 `status` 的枚举去猜。
@@ -4156,6 +4165,10 @@ leave 分开 / 过期级联 / 观众读不续命 / 读写权限矩阵 / 观众�
 一回合：`creating`（各自交片）→ `screening`（全员展映 + 点赞）→ `voting`（投票 / 弃权）→
 `settled`（服务端算两个榜 + 扣血 + 淘汰）→ `next`（回合 +1，回到 `creating`）。
 
+★ **创意对对碰（`room.rules === "duel"`，2026-11-29）**：同一套端点与状态机，但 **6 段上限、不扣血、
+不淘汰、跳过事件回合**，结算榜上也没有 `damage` / `hp` / `eliminated` 三格 ——
+逐条见「工坊对局：创意对对碰（duel）」。本节余下写的都是**经典**的规则（duel 的差别只在那几处）。
+
 ### 数据放在房间文档的 `rounds[]` 里（不另开集合）
 
 | 字段 | 说明 |
@@ -4292,6 +4305,11 @@ videoUrl?: string, posterUrl?: string, placeholder?: boolean, modelTier?: string
 
 `ranking` 从好到差排好；`winners` 是 **userId 数组**（与 App `winnersOf` 的形状一致），
 按 hp 降序、同血按 userId 定序（settle 与下一次 `next` 的 `GAME_OVER.winners` 是同一串）。
+
+★ **创意对对碰（`rules: "duel"`）的 `ranking` 行没有 `damage` / `hp` / `eliminated`**：这三格
+**不出现**（不是 0 / false）—— duel 不扣血、不淘汰。`settlement.winners` 在 duel 里也不出：
+胜者 = 6 段累计段分最高的人，只在第 6 段之后的 `next`（`GAME_OVER`）里给。
+`phaseScores` 的形状与经典**完全同一份**（它本来就只有五项分 + 合计）。详见「工坊对局：创意对对碰」。
 
 #### 段分账本 `phaseScores`（2026-11-28，联机计分链）
 
@@ -4494,14 +4512,14 @@ App 的「战绩 + 每回合影片回放」用它一次读全：房间文档 `ro
 | 404 | `ROOM_NOT_FOUND` | 房号不对 / 已过期（与房间端点同一个码） |
 | 404 | `TARGET_NOT_IN_ROOM` | 点赞 / 投票的对象不在这回合（非成员或已淘汰） |
 | 404 | `ROUND_NOT_FOUND` | 这间房还没开始任何回合 |
-| 404 | `NO_EVENT` | 这一回合不是事件回合（第 1/3/5… 回合结算后；带 `round` / `eventRounds`） |
+| 404 | `NO_EVENT` | 这一回合不是事件回合（第 1/3/5… 回合结算后；带 `round` / `eventRounds`）。★ **duel 房永远是这个码**（跳过事件回合，带 `reason: "duel"` / `eventRounds: []`） |
 | 409 | `ROOM_NOT_PLAYING` | 房间还在 `waiting`，不能开回合 |
 | 409 | `ROUND_ALREADY_STARTED` | 已经有回合了（`start` 是「开第 1 回合」，之后走 `next`） |
 | 409 | `NOT_ALL_SUBMITTED` | 还有人没交片，不能进 `screening` |
 | 409 | `WRONG_PHASE` | 当前阶段不允许这个动作（带 `phase` / `expected`） |
 | 409 | `NOT_IN_ROOM` / `PLAYER_ELIMINATED` | 不是房间成员 / 已淘汰的人还想交片、点赞、投票、读事件 |
 | 409 | `ROUND_NOT_SETTLED` | 上一回合没结算就 `next`；**或**在不是 `settled` 的当前回合读 / 选事件（含已 `next` 到下一回合） |
-| 409 | `GAME_OVER` | 已剩到胜者名额（`next` / 事件端点；带 `winners`，可能为空数组 = 平局） |
+| 409 | `GAME_OVER` | 已剩到胜者名额（`next` / 事件端点；带 `winners`，可能为空数组 = 平局）。★ duel 房的判据是**第 6 段已结算**，`winners` = 累计段分最高的人 |
 | 409 | `NO_ENTRIES` | 结算时这一回合没有任何可结算的作品（正常流程不会出现） |
 | 503 | `GAME_ROUNDS_OFF` | 这台服务器 `GAME_ROUNDS=off`（房间端点不受影响，仍是 `GAME_ROOMS` 管） |
 | 503 | `GAME_EVENTS_OFF` | 这台服务器 `GAME_EVENTS_API=off`（回合端点不受影响） |
@@ -4685,6 +4703,156 @@ A publish → B 订阅者收到、A 自己的只收到一次（回环去重）�
 `gameRoomStreamShared=false`；REDIS_URL 写错 / 指向不可用端口只 warn 一次、进程不崩。
 **需要 Redis**（`REDIS_TEST_URL`，缺省 `redis://127.0.0.1:6379`），连不上时跳过并打印原因
 （CI 的 jest 带 Redis service，会真跑）。
+
+## 工坊对局：创意对对碰（duel，2026-11-29）
+
+设计正本在 app 仓 `docs/duel-mode.md`（§2.1 卡组与原因码、§9.5 计分、§9.8 服务端清单），
+规则实现在 `server/src/config/gameDuel.js`（**唯一一处**）。这一节只写**两端要对上**的那部分。
+
+**一句话**：duel 是「预选卡组 → 6 段 × 10 秒 → 每段发 5 张手牌 → 出片 / 展映 / 点赞 / 投票 → 累计段分」
+的玩法。**没有金币、利息、商店、事件回合、风格选择；没有 HP、没有扣血、没有淘汰**；
+段分公式与点赞 / 投票规则与经典**完全同一份**（`config/gameScoring`，见「工坊对局：回合引擎」）。
+
+### 模式与房间
+
+- 队列模式新增 `duel4` / `duel8`（4 座 / 8 座），**与 `match4` / `match8` 分池**：
+  老客户端在 `match4` 池里排队，绝不会被撮合进 duel 房（拿 `match4` 代跑会按经典规则进局 ——
+  有金币 / 商店 / 事件 / 扣血淘汰，而**一句报错都没有**）。
+- `POST /api/game/rooms` 也接受 `mode: "duel4" | "duel8"`（房主建房 + 房号邀请），房门 `rules: "duel"`。
+- 房间文档新增 `rules: "classic" | "duel"`（建房时由模式钉下，缺省 classic；老房间没有这一格按模式现推）。
+- 房间快照（`GET /api/game/rooms/:code`、SSE 的 `snapshot` / `update`、`/rooms` 的 `room`）**新增**：
+
+  | 字段 | classic | duel |
+  |---|---|---|
+  | `rules` | `"classic"` | `"duel"` |
+  | `maxRounds` | `null` | `6`（一局几段） |
+  | `segmentSeconds` | `null` | `10`（每段一段片的固定时长） |
+  | `currentRound` | `{ round, phase }` 或 `null` | 同左（还没开第 1 回合时 `null`） |
+  | `roundsPlayed` | 已开过的回合数（含正在打的那一段） | 同左 |
+  | `members[].hp` | 数字（开局 100，结算扣） | **`null`**（没有 HP 这个概念） |
+  | `members[].deck` | `null` | 卡组元数据（见下） |
+
+  这些都是**加字段**：老客户端不认就忽略，经典房的形状与行为一个都没变。
+
+### 卡组（`deck`）
+
+服务端**没有卡目录**（卡是玩家本机的事实）。所以卡组是**客户端报上来的元数据**，服务端只做
+「能判的就判」的校验 —— 它挡的是两端拼接错位（改了卡组没重发、把人家的卡 id 塞进来），
+**不是安全边界**。
+
+请求体（`POST /api/game/queue`、`POST /api/game/rooms`、`POST /api/game/rooms/join`、
+`POST /api/game/rooms/:code/ready` 都收这一个 `deck` 字段）：
+
+```jsonc
+{
+  "deck": {
+    "id": "deck-abc",            // 必填，1~64 字
+    "name": "夜航四人组",         // 可选，≤64 字
+    "cardCount": 42,             // 可选（有 cardIds 时以服务端算出来的为准）
+    "hash": "2f6ac4bc",          // 可选：卡组的身份指纹（算法见下）
+    "cardIds": ["c1", "c2"],     // 可选：卡组里的卡 id（≤64 项，每项 ≤64 字）
+    "cards": [{ "id": "c1", "type": "character" }], // 可选：这些卡的卡种（服务端没有卡目录）
+    "counts": { "character": 3, "scene": 1, "prop": 38 } // 可选：不带 cardIds 时只报三个计数
+  }
+}
+```
+
+规则（与 App `duel/draft.validateDuelDeck` 逐条一致）：**40~50 张**（按去重后的有效卡算）、
+**人物 ≥3**、**场景 ≥1**、道具不限（可以为 0）、同一张卡只出现一次、只认 `character` / `scene` /
+`prop`（背景卡 / 风格卡不参与）。判不了的（只报 `cardCount`、没有卡种表）**不装样子**：
+人物 / 场景那两条跳过。
+
+失败一律 `400 BAD_DECK`，带一个 `reason`（8 个码，与 App `DuelDeckIssueCode` 同名）：
+
+| `reason` | 什么时候 | 附带字段 |
+|---|---|---|
+| `empty-deck` | 没有卡组 / `deck.id` 缺失 / 0 张 | `need: 40` / `actual: 0` |
+| `count-too-few` | 去重后 < 40 张 | `need: 40` / `actual` |
+| `count-too-many` | 去重后 > 50 张 | `need: 50` / `actual` |
+| `duplicate-card` | 同一张卡出现两次 | `actual` / `cardIds`（最多 8 个） |
+| `unknown-card` | `cardIds` 里的卡在 `cards` 里没有 / **`hash` 与 `cardIds` 对不上** | `actual` / `cardIds` |
+| `unsupported-kind` | 混进背景卡 / 风格卡 | `actual` / `cardIds` |
+| `characters-too-few` | 人物卡 < 3 | `need: 3` / `actual` |
+| `scenes-too-few` | 场景卡 < 1 | `need: 1` / `actual` |
+
+- **`hash` 算法（App 下一轮照它实现）**：`FNV-1a 32 位`，对**去重并排序**后的卡 id 用 `"\n"` 连起来算，
+  输出 8 位小写 hex（`server/src/config/gameDuel.js` 的 `deckHashOf`）。给了 `hash` 且带了 `cardIds`
+  就必须对得上 —— 对不上说明这一发送的卡组与它声称的不是同一套，按 `unknown-card` 报
+  （App 那句话是「有 N 张卡已经不在卡片库里：删掉它们，或重新加卡」，方向正确）。
+- **落库的形状只有元数据**：`{ id, name, cardCount, hash, counts }` —— **不留卡 id 清单**
+  （快照会把这份元数据回给同屋其他玩家，「谁有哪些卡」不该跟着外泄）。
+  `cardCount` / `counts` 是**服务端算出来的**（客户端说 42 张、清单里只有 30 张有效的，按 30 判）。
+- **什么时候判**：进队 / 建房 / 进房 / 准备 各判一次（坏卡组不进房间），
+  **开局再判一次**（落库的卡组可能被改 / 是老数据）→ `400 BAD_DECK` + `reason` + `playerId`。
+- **卡组在这一局里冻住**：进房那一刻记下；之后 `ready` 带**同一套**（同 `id` + 同 `hash`）照旧，
+  换一套 → `409 DECK_LOCKED`（带房间里那一份的元数据）。理由：断线重连靠
+  "roomCode + playerId + round" 重发这一段手牌，换一套卡组就等于换了一副牌。
+- 仅在**等待中**（还没撮合 / 还没开局）时，排队行上的卡组可以被续队请求覆盖。
+- `duel4` / `duel8` 的 `deck` **必填**（没有卡组坐不上桌）；**经典模式 / 经典房整份忽略 `deck`**
+  （不校验、不落库 —— 客户端可能顺手把手上那套卡组塞进每一发排队 / 建房请求，而那一套未必合法；
+  让新玩法的字段把老玩法挡在门外是更糟的错）。不带的经典请求与升级前完全一致。
+
+### 回合引擎（`rules: "duel"`）
+
+沿用同一个回合骨架：`creating → screening → voting → settled`，接口与错误码**不改**
+（`rounds/start`、`rounds/entries`、`rounds/phase`、`rounds/like`、`rounds/vote`、`rounds/settle`、`rounds/next`）。
+duel 分支只改这几处：
+
+1. **6 段上限**：`maxRounds = 6`（`config/gameDuel.SEGMENTS`）。第 6 段结算之后的第一次
+   `POST .../rounds/next` → `409 GAME_OVER` + `winners`，房间落成 `status: "over"`。不会建出第 7 段。
+2. **胜者 = 累计段分最高的人**：6 段 `phaseScores` 按 `playerId` 累加（总分 → 票 → 赞 → `playerId` 定序，
+   同分同名次），`winners` = 最高分的那些人（同分并列都算；规则与 App `scoring.matchLeaderboardOf` 一致）。
+3. **不扣血 / 不淘汰**：结算**不写** `members[].hp`；`settlement.ranking` 的每一行**没有**
+   `damage` / `hp` / `eliminated` 三格（不是 0 / false，而是**不出现**）；`phaseScores` 照旧只有
+   五项分 + 合计（它本来就没有那三格）。`settlement.winners` 在 duel 里不出（胜者只在 `GAME_OVER` 出）。
+4. **跳过事件回合**：duel 房没有事件 —— `GET /api/game/rooms/:code/rounds/events` 与
+   `POST .../events/choice` 一律 `404 NO_EVENT`（带 `reason: "duel"`、`eventRounds: []`），
+   与"这一回合没有题"是同一个码，不另编一个。
+5. **快照补两格**（重连用）：`GET .../rounds/current` 与房间快照新增长/已有字段见上；
+   回合快照 `rounds/current` 另加 `rules` / `maxRounds` / `segmentSeconds` / **`deck`**
+   （**我自己**这一局用的卡组；观众读不到别人的卡组，经典局恒 `null`）。
+6. **历史 / 回放**（`GET .../rounds/history`）：`room` 里多 `rules` / `maxRounds`；
+   `summary.perPlayer[].hp` 在 duel 里是 `null`，并多一格 `deck`（那一局用的卡组元数据）；
+   每个已结算回合的 `settlement` 与 settle 回包同形（没有 damage / hp / eliminated）。
+
+**断线重连**（`roomCode + playerId + round`）：服务端不抽牌（卡是本机事实），它只把**重发这一段**
+需要的三样给全 —— `GET /api/game/rooms/:code` 的 `currentRound` / `roundsPlayed` /
+`members[].deck`，以及 `GET .../rounds/current` 的 `round` / `phase` / `deck`。
+App 用 `roomCode + playerId + round` 当随机种子 + 这份卡组，就能把同一段的 5 张手牌原样重发；
+累计榜读 `phaseScores`。卡组冻住保证重连前后是同一副牌。
+
+**券**：与经典**同一套**（`gameTickets`）。出片那一发照旧 `payWithTicket`（请求头 `X-Game-Ticket: 1`
+或请求体 `payWithTicket: true`），扣 1 张券 / 不扣 token；**没有"对对碰券"**这种东西，
+`config/gameTicket` 里也没有任何 duel 专属的额度或价格（`tests/gameDuel.spec.js` 钉着）。
+
+### 能力位与急停
+
+- `GET /api/ark/health` 新增 **`gameDuel: true|false`**：这台服务器认 duel4 / duel8、认 `deck`、
+  回合引擎按 `rules: "duel"` 走 6 段。判据 = 房间 + 回合引擎 + `GAME_DUEL` 三个开关。
+  **读不到这一位 = 老服务端**：App 首屏按经典那套口径藏「创意对对碰」入口 / 显示「AI 对战」
+  （拿不准就藏起来，别先摆出来再吃一个 `400 BAD_MODE`）。
+- `gameRoomModes` 里也会列 `duel4` / `duel8`（老 App 不读这个数组，它自己写死 4/8/custom）。
+- 急停 `GAME_DUEL=off`：`POST /api/game/queue` / `POST /api/game/rooms` 收 duel 模式一律
+  `503 GAME_DUEL_OFF`，`gameDuel: false`、`gameRoomModes` 不列那两种。
+  ★ **已经在打的 duel 局不受影响**（读 / 开局 / 交片 / 结算照旧）：急停停的是"新开一局"。
+
+### 还没做（有意）
+
+- `POST .../rounds/entries` **不收** `deck` 元数据（app 仓 `docs/duel-mode.md` §9.8 第 5 条）：
+  卡组已经在**成员**上（开局校验过、快照回显），交片再带一份就是同一件事的第二处真相。
+  App 要展示"这一段谁用的哪套卡组"读 `rounds/current` 之外的历史 `summary.perPlayer[].deck`。
+- 服务端**不抽牌**、不存手牌 / 废纸篓：那是本机状态（同一份 `drawDuelDraft` 在 App 里）。
+- duel 的历史 / 回放没有独立的存储：与经典一样内嵌在房间文档的 `rounds[]` 里（房间过期即没）。
+
+### 测试
+
+`server/tests/gameDuel.spec.js`（25 条）：8 个 `BAD_DECK` 原因码逐个 + hash 不符 + 只报元数据 +
+合法卡组 / 经典不带卡组照常进队；duel4 / duel8 撮合、两种池子互不干扰、**duel4 与 match4 分池**；
+建房 / 进房 / 准备 / 开局四道卡组闸与 `DECK_LOCKED`；打满 6 段的整局（段分 188 / 每段 10 秒 /
+不扣血 / 不淘汰 / 第 6 段后 `GAME_OVER` + 胜者）；事件在 duel 里 `NO_EVENT`、经典同一时刻有题；
+经典局照旧扣血（2 人局 5 / 10）与事件；重连三样字段与观众读不到卡组；duel 局里带券出片扣 1 张券、
+不扣 token、无 duel 专属券配置；`gameDuel` 能力位与 `GAME_DUEL=off`（含存量局照旧）。
+
 
 ## 客户端接入约定
 

@@ -51,6 +51,14 @@
  * | GET    | /api/game/rooms/:code/rounds/events        | 房间成员 | 当前待选事件（服务端出题，同房间同回合同一个） |
  * | POST   | /api/game/rooms/:code/rounds/events/choice | 房间成员 | `{optionId}` 记录我的选择（幂等，第一选作数） |
  *
+ * ★ 创意对对碰（duel，2026-11-29，契约见 `docs/api-contract.md`「工坊对局：创意对对碰」）：
+ *   同一个文件、同一批端点（**一条都没加**）—— 只多了两处**请求字段**与一种模式：
+ *     · `POST /rooms` / `/rooms/join` / `/rooms/:code/ready` / `/queue` 的 body 收 `deck`
+ *       （卡组元数据；`deckInputOf` 是唯一解析入口，坏卡组 400 `BAD_DECK` + 8 个原因码之一）；
+ *     · 模式多认 `duel4` / `duel8`（与 match4 / match8 分池，不能互相代跑）；
+ *     · duel 房的事件两个端点回 404 `NO_EVENT`（跳过整个事件回合），其余回合端点的形状与经典一致。
+ *   路由里照旧**不写任何规则判断**：卡组合法性与 6 段上限都在 config/gameDuel 与两个 service 里。
+ *
  * ★ 所有判定都在 `services/gameRoom.service.js` 与 `services/gameRound.service.js`（唯一实现）；这个文件只做
  *   ① 关掉时的 503 闸 ② 限流 ③ 把 service 的 `{ok:false, status, code, message}` 照原样回给客户端。
  *   路由里**不写任何**「几个人能开局 / 谁算房主」的判断 —— 那种句子抄第二遍就会跟服务端说出两种话。
@@ -247,15 +255,19 @@ function replyWrite(res, result, code, { okStatus = 200, bumpCodes = [] } = {}) 
 /**
  * POST /api/game/rooms —— 建房
  *
- * 请求体：`{ mode: "match4"|"match8"|"custom", seats?: 2..8, visibility?: "public"|"private" }`
+ * 请求体：`{ mode: "match4"|"match8"|"duel4"|"duel8"|"custom", seats?: 2..8,
+ *   visibility?: "public"|"private", deck?: {…} }`
  * 回包 201：`{ ok:true, room }`（房间快照，形状见下方 GET）
  *
  * ★ `visibility`（2026-11-24）：缺省 **private**（老客户端不带这一位 → 还是私人房）；
  *   `"public"` 才会出现在 `GET /api/game/rooms` 的公开房列表里。别的值 → 400 `BAD_VISIBILITY`
  *   （不静默当 private：客户端以为建了公开房、大厅里却找不到，一句错都没有）。
+ * ★ `deck`（创意对对碰，2026-11-29）：`duel4` / `duel8` **必填**（没有卡组的 duel 房开不了局）；
+ *   形状与 400 `BAD_DECK` 的 8 个原因码见 docs/api-contract.md「工坊对局：创意对对碰」。
  * 400 `BAD_MODE` / `BAD_SEATS`（custom 的座位不是 2~8 的整数）/ `SEATS_LOCKED`
- *     （match4 给了 6 座：座位数由模式锁死，**不静默忽略**）/ `BAD_VISIBILITY`
+ *     （match4 给了 6 座：座位数由模式锁死，**不静默忽略**）/ `BAD_VISIBILITY` / `BAD_DECK`
  * 409 `ALREADY_IN_ROOM`（已经在别的房里，带那间房的 `code`）
+ * 503 `GAME_DUEL_OFF`（`GAME_DUEL=off` 时 duel 模式开不了新房；存量局照旧）
  */
 router.post("/rooms", requireAuth, createLimit, async (req, res, next) => {
   try {
@@ -265,6 +277,7 @@ router.post("/rooms", requireAuth, createLimit, async (req, res, next) => {
       mode: body.mode,
       seats: body.seats,
       visibility: body.visibility,
+      deck: body.deck,
     });
     reply(res, result, 201);
   } catch (err) {
@@ -307,14 +320,15 @@ router.get("/rooms", requireGamePublicRoomsOn, requireAuth, listLimit, async (re
 /**
  * POST /api/game/rooms/join —— 凭 6 位码进房（大小写不敏感，`ab3k7q` = `AB3K7Q`）
  *
- * 请求体：`{ code }`
+ * 请求体：`{ code, deck? }`（`deck` 只在 duel 房是必填的，见 docs/api-contract.md「创意对对碰」）
  * 错误码：404 `ROOM_NOT_FOUND`（码错 / 已过期）/ 409 `ROOM_ALREADY_STARTED` / 409 `ROOM_FULL`
  *        （带 `seats` / `memberCount`）/ 409 `ALREADY_IN_ROOM`（带快照：重复点击也当「你已经在里面」）
+ *        / 400 `BAD_DECK`（duel 房没带卡组或卡组不合法）
  */
 router.post("/rooms/join", requireAuth, joinLimit, async (req, res, next) => {
   try {
     const body = req.body || {};
-    replyWrite(res, await gameRoom.joinRoom({ userId: req.user._id, code: body.code }));
+    replyWrite(res, await gameRoom.joinRoom({ userId: req.user._id, code: body.code, deck: body.deck }));
   } catch (err) {
     next(err);
   }
@@ -323,15 +337,18 @@ router.post("/rooms/join", requireAuth, joinLimit, async (req, res, next) => {
 /**
  * GET /api/game/rooms/:code —— 房间快照（大厅 / 对局里都用它轮询）
  *
- * 回包：`{ ok:true, room: { code, roomId, mode, seats, status, state, origin, visibility, hostId,
- *   requiredPlayers, memberCount, spectators:{count},
- *   members:[{userId, username, avatarUrl, seat, ready, hp, isHost, joinedAt}],
+ * 回包：`{ ok:true, room: { code, roomId, mode, rules, maxRounds, segmentSeconds, seats, status, state,
+ *   origin, visibility, hostId, requiredPlayers, memberCount, currentRound, roundsPlayed, spectators:{count},
+ *   members:[{userId, username, avatarUrl, seat, ready, hp, deck, isHost, joinedAt}],
  *   canStart, startBlockedBy, winners, finishedAt, createdAt, updatedAt, startedAt, lastSeenAt, expiresAt } }`
  * ★ 座位是**派生量**（数组下标），迟到 / 退房之后自然重排，不落库。
  * ★ `updatedAt` = 最后一次**状态变化**；成员轮询只刷 `lastSeenAt`（它才是过期判据）。
  * ★ `state` 是 App 认的三态（`waiting` / `playing` / `over`；`status` 保留给老包，另有历史遗留的 `closed`）。
  *   `state: "over"` 时 `winners` 是 userId 数组（**空数组 = 平局**）、`finishedAt` 是结束时间；
  *   没结束时这两项是 `null`（稳定的形状，App 不用先判字段在不在）。每个人身上的 `hp` 照旧给。
+ * ★ 创意对对碰（2026-11-29）：`rules: "duel"` 时 `maxRounds: 6` / `segmentSeconds: 10` /
+ *   `members[].hp: null`（没有 HP）/ `members[].deck` 是这一局用的卡组元数据（经典房全是 null）。
+ *   断线重连要的 `currentRound` / `roundsPlayed` 也在这里（见 docs/api-contract.md「创意对对碰」）。
  * ★ 观众（2026-11-24）读到的也是这一份：快照本来就只给计数（别人的 `likedByMe` 之类是「看的人」
  *   视角），没有私有信息要投影掉；`spectators.count` 是观众人数（**只给数，不给名单**）。
  * ★ 读快照不给房间续命（只有成员读才续），所以观众也不会把一间没人管的房留在库里。
@@ -400,12 +417,18 @@ router.post("/rooms/:code/spectate/leave", requireGameSpectatorsOn, requireAuth,
 
 /**
  * POST /api/game/rooms/:code/ready —— 准备 / 取消准备（只认布尔）
- * 请求体：`{ ready: true|false }`；回包 `{ ok:true, room }`
+ * 请求体：`{ ready: true|false, deck? }`；回包 `{ ok:true, room }`
+ * ★ `deck` 是创意对对碰的卡组：房间里还没有这一套时落库；已经有一套时换一套 → 409 `DECK_LOCKED`
+ *   （卡组在这一局里冻住，见 services/gameRoom.setReady 的 ★）。
  */
 router.post("/rooms/:code/ready", requireAuth, actLimit, async (req, res, next) => {
   try {
     const body = req.body || {};
-    replyWrite(res, await gameRoom.setReady({ userId: req.user._id, code: req.params.code, ready: body.ready }), req.params.code);
+    replyWrite(
+      res,
+      await gameRoom.setReady({ userId: req.user._id, code: req.params.code, ready: body.ready, deck: body.deck }),
+      req.params.code,
+    );
   } catch (err) {
     next(err);
   }
@@ -414,7 +437,8 @@ router.post("/rooms/:code/ready", requireAuth, actLimit, async (req, res, next) 
 /**
  * POST /api/game/rooms/:code/start —— 开局（**仅房主**）
  * 错误码：403 `NOT_HOST` / 409 `ROOM_ALREADY_STARTED` / 409 `NOT_ENOUGH_PLAYERS`（`need`/`have`）/
- *        409 `NOT_ALL_READY`（`waitingOn`）
+ *        409 `NOT_ALL_READY`（`waitingOn`）/ 400 `BAD_DECK`（duel 房有人没有合法卡组，带 `reason` +
+ *        `playerId`，见 docs/api-contract.md「创意对对碰」）
  */
 router.post("/rooms/:code/start", requireAuth, actLimit, async (req, res, next) => {
   try {
@@ -440,15 +464,18 @@ router.post("/rooms/:code/kick", requireAuth, actLimit, async (req, res, next) =
 /**
  * POST /api/game/queue —— 进队 / 续队（**也是撮合的那一拍**；客户端每 2~5 秒调一次）
  *
- * 请求体：`{ mode: "match4"|"match8" }`
+ * 请求体：`{ mode: "match4"|"match8"|"duel4"|"duel8", deck? }`
+ *   ★ `duel4` / `duel8` **必须带 `deck`**（创意对对碰的卡组元数据，见 docs/api-contract.md
+ *     「创意对对碰」）；经典模式带不带都行。
  * 回包 `status: "waiting"`：`{ queued, need, etaSec, position, enqueuedAt, pools }`
  * 回包 `status: "matched"`：**带 `code` / `roomId` / `room`** —— 匹配成功就是在这里拿到房间码的
- * 错误码：400 `BAD_MODE` / 409 `ALREADY_IN_ROOM` / 409 `QUEUE_MODE_CONFLICT`（先 DELETE 再换模式）
+ * 错误码：400 `BAD_MODE` / 400 `BAD_DECK`（duel 没带卡组 / 卡组不合法，带 8 个原因码之一）/
+ *        409 `ALREADY_IN_ROOM` / 409 `QUEUE_MODE_CONFLICT`（先 DELETE 再换模式）/ 503 `GAME_DUEL_OFF`
  */
 router.post("/queue", requireAuth, queueLimit, async (req, res, next) => {
   try {
     const body = req.body || {};
-    reply(res, await gameRoom.enqueue({ userId: req.user._id, mode: body.mode }));
+    reply(res, await gameRoom.enqueue({ userId: req.user._id, mode: body.mode, deck: body.deck }));
   } catch (err) {
     next(err);
   }
