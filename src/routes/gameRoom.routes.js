@@ -36,6 +36,7 @@
  * |---|---|---|---|
  * | POST   | /api/game/rooms/:code/rounds/start   | **仅房主** | 开第 1 回合（`playing` 且还没有回合） |
  * | POST   | /api/game/rooms/:code/rounds/entries | 房间成员 | 交片（一人一条、重复覆盖；只在 creating） |
+ * | PUT    | /api/game/rooms/:code/rounds/seat-table | 房间成员（duel） | 写**本人这一段**的桌面快照（整份覆盖；段号不符 409 `STALE_TABLE`） |
  * | GET    | /api/game/rooms/:code/rounds/current | 房间成员 | 当前回合快照（展映 / 投票屏轮询） |
  * | GET    | /api/game/rooms/:code/rounds/history | 房间成员 | 历史回合 + 战绩（全部回合、按 round 升序；只读） |
  * | POST   | /api/game/rooms/:code/rounds/phase   | **仅房主** | `{phase:"screening"\|"voting"}` 推进阶段 |
@@ -52,12 +53,17 @@
  * | POST   | /api/game/rooms/:code/rounds/events/choice | 房间成员 | `{optionId}` 记录我的选择（幂等，第一选作数） |
  *
  * ★ 创意对对碰（duel，2026-11-29，契约见 `docs/api-contract.md`「工坊对局：创意对对碰」）：
- *   同一个文件、同一批端点（**一条都没加**）—— 只多了两处**请求字段**与一种模式：
+ *   同一个文件、同一套回合端点 —— 只多了两处**请求字段**、一种模式，以及一个**新端点**
+ *   `PUT /rooms/:code/rounds/seat-table`（2026-11-29 补：本人这一段的桌面快照，重连恢复桌面用）：
  *     · `POST /rooms` / `/rooms/join` / `/rooms/:code/ready` / `/queue` 的 body 收 `deck`
  *       （卡组元数据；`deckInputOf` 是唯一解析入口，坏卡组 400 `BAD_DECK` + 8 个原因码之一）；
+ *     · 交片 body 可带 `seatTable`（与 deck 同一条：经典房整份忽略）；
  *     · 模式多认 `duel4` / `duel8`（与 match4 / match8 分池，不能互相代跑）；
- *     · duel 房的事件两个端点回 404 `NO_EVENT`（跳过整个事件回合），其余回合端点的形状与经典一致。
- *   路由里照旧**不写任何规则判断**：卡组合法性与 6 段上限都在 config/gameDuel 与两个 service 里。
+ *     · duel 房的事件两个端点回 404 `NO_EVENT`（跳过整个事件回合）；
+ *     · 房间 / 回合快照在 duel 房多一格 `seatTable`（**只有本人**有值；经典房不出现这个键）。
+ *   其余回合端点的形状与经典一致。
+ *   路由里照旧**不写任何规则判断**：卡组合法性、6 段上限、桌面形状与段号校验全在
+ *   config/gameDuel 与两个 service 里。
  *
  * ★ 所有判定都在 `services/gameRoom.service.js` 与 `services/gameRound.service.js`（唯一实现）；这个文件只做
  *   ① 关掉时的 503 闸 ② 限流 ③ 把 service 的 `{ok:false, status, code, message}` 照原样回给客户端。
@@ -530,13 +536,16 @@ router.post("/rooms/:code/rounds/start", requireAuth, actLimit, async (req, res,
  * POST /api/game/rooms/:code/rounds/entries —— 我这一回合的交片（**一人一条，重复提交覆盖**）
  *
  * 请求体：`{ prompt, cardNames: string[], roles?: number, items?: number, videoUrl?, posterUrl?,
- *   placeholder?, modelTier? }`
+ *   placeholder?, modelTier?, seatTable?: { round, roles, scene, items } | null }`
  *   · `roles` / `items` = 这一段实际点名使用的人物卡 / 道具卡数（2026-11-28，联机计分链的两个输入；
  *     字段名与 App `scoring.ts` 的 `PhaseScoreEntry.roles / .items` 一致）；**可选、缺省 0**。
- * 回包：当前回合快照（与 GET current 同形）
+ *   · `seatTable`（duel，2026-11-29 补）：顺带把这一段摆好的桌面交上来，与交片**同一次原子写**。
+ *     形状 / 规则见「创意对对碰」契约；经典房**整份忽略**（与 deck 同一条）。
+ * 回包：当前回合快照（与 GET current 同形；duel 房多一格本人 `seatTable`）
  * ★ 重复提交是**覆盖**（`submittedAt` 刷新），但 `entryId` **保持不变**（2026-11-24：
  *   举报 `game-entry` 认它；客户端不许自带这个字段，服务端说了算）。
  * 错误码：400 `BAD_PROMPT` / 400 `PROMPT_TOO_LONG` / 400 `BAD_CARD_NAMES` / 400 `BAD_ENTRY_FIELD` /
+ *        400 `BAD_SEAT_TABLE`（带了坏桌面）/ 409 `STALE_TABLE`（桌面是上一段的，整发拒）/
  *        404 `ROUND_NOT_FOUND` / 409 `NOT_IN_ROOM` / 409 `PLAYER_ELIMINATED` / 409 `WRONG_PHASE`
  */
 router.post("/rooms/:code/rounds/entries", requireAuth, actLimit, async (req, res, next) => {
@@ -552,10 +561,40 @@ router.post("/rooms/:code/rounds/entries", requireAuth, actLimit, async (req, re
 });
 
 /**
+ * PUT /api/game/rooms/:code/rounds/seat-table —— 写**本人这一段**的桌面快照（duel，2026-11-29 补）
+ *
+ * 请求体：`{ seatTable: { round, roles, scene, items } | null }`
+ *   · `round` 必须是**当前这一段**；旧段号 409 `STALE_TABLE`（不覆盖库里那一份）。
+ *   · **整份覆盖**：App 每摆 / 拆一张卡把整桌现状发一次，服务端不做合并（增量在并发下会拼出
+ *     没有对应状态的桌子；整份覆盖谁后到谁赢）。
+ *   · `null` = 清空（段末清台之后重连应当看到空桌）。
+ * 回包：`{ ok, round, seatTable }`（`seatTable` = 落库那一份的对外形状；清空时 null）
+ * ★ 只给本人：写入者就是这条快照的主人；其他成员 / 观众读快照时这一格永远是 null。
+ * ★ **不广播** SSE（桌面是私有状态，别人读到 null；每摆一张卡推一轮整桌快照只是噪音）。
+ * ★ 校验顺序：观众闸 → 成员 → `NOT_DUEL`（经典房根本没有这个玩法）→ 有没有回合 → 桌面形状。
+ * 错误码：403 `SPECTATOR_NOT_ALLOWED` / 409 `NOT_IN_ROOM` / 409 `NOT_DUEL` / 404 `ROUND_NOT_FOUND` /
+ *        400 `BAD_SEAT_TABLE` / 409 `STALE_TABLE` / 409 `TABLE_CONFLICT`
+ */
+router.put("/rooms/:code/rounds/seat-table", requireAuth, actLimit, async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    // reply（不是 replyWrite）：桌面不广播，见上面 ★
+    reply(
+      res,
+      await gameRound.setSeatTable({ userId: req.user._id, code: req.params.code, seatTable: body.seatTable }),
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
  * GET /api/game/rooms/:code/rounds/current —— 当前回合快照（展映 / 投票屏轮询它；成员读续命）
  *
  * 回包：`{ ok, round, phase, entries:[{ entryId, userId, name, prompt, cardNames, videoUrl, posterUrl,
  *   placeholder, likes, likedByMe, votes, votedByMe }], allSubmitted, likesPending, votesPending }`
+ * ★ duel 房多一点：`rules` / `maxRounds` / `segmentSeconds` / `deck`（本人卡组）/
+ *   `seatTable`（**本人这一段**的桌面快照；观众 / 其他人是 null，经典房不出现这个键）。
  * ★ `entryId`（2026-11-24）是这条投稿的**稳定 id**（首次交片生成、覆盖提交不变），也是举报
  *   `game-entry` 的 targetId；老房间的存量投稿没有它 → 回 `null`（重交一次就有）。
  * ★ `likes` / `votes` 是**计数**，`likedByMe` / `votedByMe` 是「我」视角；**谁投给谁不暴露**。

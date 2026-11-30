@@ -197,6 +197,12 @@ async function snapshotOf(room, round, { viewerId = null } = {}) {
   const rules = roomConfig.rulesOf(room);
   const duel = rules === "duel";
   const viewer = viewerId ? memberOf(room, viewerId) : null;
+  /**
+   * 我这一段的桌面（duel，2026-11-29 补）：只有本人有值；观众 / 其他成员是 null。
+   * ★ 认不出（段号不是当前段 / 卡组指纹变了 / 脏数据）也回 null，不报错 —— 判据只在
+   *   gameRoom.seatTableViewOf 一处（房间快照与回合快照共用，别在这里再实现一遍）。
+   */
+  const seatTable = duel && viewer && round ? gameRoom.seatTableViewOf(viewer, round) : null;
   return {
     round: round?.round ?? null,
     phase: round?.phase ?? null,
@@ -218,6 +224,12 @@ async function snapshotOf(room, round, { viewerId = null } = {}) {
      * ★ 只有看的人是成员时才有值（观众 / 路人读不到别人的卡组）；经典局恒 null。
      */
     deck: duel && viewer ? gameRoom.deckViewOf(viewer.deck) : null,
+    /**
+     * 我这一段的桌面快照（duel，2026-11-29 补）：**只有本人**有值。
+     * ★ 与 `deck` 同一层纪律（观众 / 其他人读不到别人的桌面）；经典局**不出现这个键**，
+     *   形状逐字不变（反证测试钉着）。
+     */
+    ...(duel ? { seatTable } : {}),
     entries: entries.map((entry) => {
       const key = String(entry.userId);
       return {
@@ -450,16 +462,20 @@ async function startRound({ userId, code, now = Date.now() }) {
 /**
  * POST /api/game/rooms/:code/rounds/entries
  *
- * 请求体：`{ prompt, cardNames?, roles?, items?, videoUrl?, posterUrl?, placeholder?, modelTier? }`
+ * 请求体：`{ prompt, cardNames?, roles?, items?, videoUrl?, posterUrl?, placeholder?, modelTier?,
+ *   seatTable?: { round, roles, scene, items } | null }`
  *   · `roles` / `items` = 这一段实际点名使用的人物卡 / 道具卡数（计分链的两个输入，
  *     字段名与 App `scoring.ts` 的 `PhaseScoreEntry.roles / .items` 一致）；**可选、缺省 0**，
  *     老客户端不发也照常交片（见 `entryInputOf` 的 ★）。
+ *   · `seatTable`（duel，2026-11-29 补）= 这一段摆好的桌面（形状见 config/gameDuel.parseSeatTable）；
+ *     只对 duel 房有意义，经典房**整份忽略**；段号不符 409 `STALE_TABLE`（整发拒，交片也不写）。
  *
  * 一人一条，**重复提交覆盖**（`submittedAt` 刷新）。只在 `phase: "creating"`。
  * ★ 每条投稿有一个**稳定的** `entryId`（首次交片生成、覆盖不换）：举报 `game-entry` 认它，
  *   见下面 submitEntry 里的 ★★ 与 models/GameRoom.js 的 roundEntrySchema。
  * 错误：409 `NOT_IN_ROOM` / 409 `PLAYER_ELIMINATED` / 404 `ROUND_NOT_FOUND` / 409 `WRONG_PHASE` /
- *      400 `BAD_PROMPT` / `PROMPT_TOO_LONG` / `BAD_CARD_NAMES` / `BAD_ENTRY_FIELD`。
+ *      400 `BAD_PROMPT` / `PROMPT_TOO_LONG` / `BAD_CARD_NAMES` / `BAD_ENTRY_FIELD` /
+ *      400 `BAD_SEAT_TABLE`（带了坏桌面）/ 409 `STALE_TABLE`（桌面是上一段的）。
  *
  * ★★ 原子 upsert 的写法（同一用户并发交两次不会出现两条）：
  *   ① 先按「这一回合里已经有我的条目」做**替换**（arrayFilters，匹配不到时不写）；
@@ -488,6 +504,34 @@ async function submitEntry({ userId, code, body, now = Date.now() }) {
   const parsed = entryInputOf(body);
   if (!parsed.ok) return parsed;
   const n = round.round;
+  /**
+   * 桌面快照（duel，2026-11-29 补）：交片这一发可以**顺带**把这一段摆好的桌面一起交上来。
+   * ★ 与交片落进**同一次**原子更新：这一条交片与这一桌卡是同一刻的事实，分开写的话并发下会出现
+   *   「交的片是桌 A、库里存的是桌 B」。
+   * ★ `null` = 清空（合法：段末清台之后再交片的时序就是这样）。
+   * ★ 经典房**整份忽略**（与 deck 同一条：新玩法的字段不该把老玩法挡在门外）。
+   * ★ 段号对不上 → 409 `STALE_TABLE`，**整发拒**（交片也不写）：收下会让人重连看到一桌不属于
+   *   这一段的卡；让 App 刷新段号后重发，问题当场可见，而不是等重连时才发现。
+   */
+  const duel = roomConfig.rulesOf(room) === "duel";
+  let seatTableDoc; // undefined = 这一发没带，库里那一份不动（null 才是"清空"）
+  if (duel && body && Object.prototype.hasOwnProperty.call(body, "seatTable")) {
+    const tableParsed = gameDuel.parseSeatTable(body.seatTable);
+    if (!tableParsed.ok) {
+      return fail("BAD_SEAT_TABLE", 400, `seatTable is invalid (${tableParsed.reason})`, {
+        reason: tableParsed.reason,
+        ...(tableParsed.limit !== undefined ? { limit: tableParsed.limit } : {}),
+        ...(tableParsed.actual !== undefined ? { actual: tableParsed.actual } : {}),
+      });
+    }
+    if (tableParsed.seatTable && tableParsed.seatTable.round !== n) {
+      return fail("STALE_TABLE", 409, "the table belongs to another segment (round mismatch)", {
+        round: n,
+        received: tableParsed.seatTable.round,
+      });
+    }
+    seatTableDoc = gameRoom.seatTableWriteDocOf(tableParsed.seatTable, member);
+  }
   /**
    * ★★ `entryId`：**首次交片生成、覆盖提交保持不变**（2026-11-24，举报 `game-entry` 的靶子，
    *   见 models/GameRoom.js 的 roundEntrySchema）。App 的举报键认的是这个 id，换一次
@@ -532,7 +576,15 @@ async function submitEntry({ userId, code, body, now = Date.now() }) {
     "rounds.$[r].entries.$[e].placeholder": doc.placeholder,
     "rounds.$[r].entries.$[e].modelTier": doc.modelTier,
     "rounds.$[r].entries.$[e].submittedAt": doc.submittedAt,
+    // 桌面快照（duel）：带了才写，没带就一个字不碰（老客户端 / 经典房走这一支）
+    ...(seatTableDoc !== undefined ? { "members.$[m].seatTable": seatTableDoc } : {}),
   };
+  /**
+   * 覆盖 / 追加两条路共用的 arrayFilters（`r` = 这一回合，`e` = 我的条目，`m` = 我这一行）。
+   * ★ `m` 只在带桌面时加：Mongo 要求每个 arrayFilter 都在 update 里用到，不带桌面的更新
+   *   带上 `m` 会报「没有用到 m」。
+   */
+  const tableFilters = seatTableDoc !== undefined ? [{ "m.userId": oidOf(userId) }] : [];
 
   let updated = null;
   for (let attempt = 0; attempt < 2 && !updated; attempt += 1) {
@@ -543,7 +595,10 @@ async function submitEntry({ userId, code, body, now = Date.now() }) {
         rounds: { $elemMatch: { round: n, phase: "creating", "entries.userId": userId } },
       },
       { $set: { ...replaceSet, lastSeenAt: at } },
-      { arrayFilters: [{ "r.round": n }, { "e.userId": oidOf(userId) }], returnDocument: "after" },
+      {
+        arrayFilters: [{ "r.round": n }, { "e.userId": oidOf(userId) }, ...tableFilters],
+        returnDocument: "after",
+      },
     );
     if (updated) break;
     updated = await GameRoom.findOneAndUpdate(
@@ -552,8 +607,11 @@ async function submitEntry({ userId, code, body, now = Date.now() }) {
         "members.userId": userId,
         rounds: { $elemMatch: { round: n, phase: "creating", "entries.userId": { $ne: userId } } },
       },
-      { $push: { "rounds.$[r].entries": doc }, $set: { lastSeenAt: at } },
-      { arrayFilters: [{ "r.round": n }], returnDocument: "after" },
+      {
+        $push: { "rounds.$[r].entries": doc },
+        $set: { lastSeenAt: at, ...(seatTableDoc !== undefined ? { "members.$[m].seatTable": seatTableDoc } : {}) },
+      },
+      { arrayFilters: [{ "r.round": n }, ...tableFilters], returnDocument: "after" },
     );
   }
   if (!updated) {
@@ -570,6 +628,99 @@ async function submitEntry({ userId, code, body, now = Date.now() }) {
     return fail("ENTRY_CONFLICT", 409, "could not write the entry, please retry");
   }
   return snapshotByRoom(updated, userId);
+}
+
+/**
+ * PUT /api/game/rooms/:code/rounds/seat-table —— 写入**本人这一段**的桌面快照（duel，2026-11-29 补）。
+ *
+ * 请求体：`{ seatTable: { round, roles, scene, items } | null }`
+ *   · `null` = 清空（段末清台之后重连应当看到一张空桌）。
+ *   · **整份覆盖**，不是增量：App 每摆 / 拆一张卡就把整桌现状发一次，服务端不做合并 ——
+ *     增量在并发下会算出「两张卡都在第 1 格」这种没有对应状态的桌子；整份覆盖谁后到谁赢，
+ *     结果永远是一张合法（或空）的桌子。
+ *   · `round` 必须等于**当前这一段**：旧段号 → 409 `STALE_TABLE`，库里那一份不动。
+ * ★ 只给本人：写入者就是快照里那一行的主人；别人 / 观众读到的永远是 `null`（与 deck 同一条纪律）。
+ * ★ 不广播 SSE：桌面是私有状态，摆一张卡就推一轮整桌快照既没用（别人读到 null）又吵；
+ *   这次写只刷 `lastSeenAt`（本人还在看这间房）。
+ * ★ 校验顺序：观众闸 → 成员 → 经典房（`NOT_DUEL`）→ 有没有回合 → 最后才是桌面形状。
+ *   这样「这间房根本不玩这套」排在「你的桌面写坏了」前面，App 的话才对得上。
+ * 错误：403 `SPECTATOR_NOT_ALLOWED` / 409 `NOT_IN_ROOM` / 409 `NOT_DUEL` / 404 `ROUND_NOT_FOUND` /
+ *      400 `BAD_SEAT_TABLE` / 409 `STALE_TABLE` / 409 `TABLE_CONFLICT`。
+ */
+async function setSeatTable({ userId, code, seatTable: raw, now = Date.now() }) {
+  const room = await gameRoom.loadRoom(code, now);
+  if (!room) return fail("ROOM_NOT_FOUND", 404, "no room with this code (wrong code, or it has expired)");
+  const spectatorDenied = gameRoom.spectatorWriteDenial(room, userId);
+  if (spectatorDenied) return spectatorDenied;
+  const member = memberOf(room, userId);
+  if (!member) return fail("NOT_IN_ROOM", 409, "you are not in this room", { roomCode: room.code });
+  if (roomConfig.rulesOf(room) !== "duel") {
+    return fail("NOT_DUEL", 409, "this room is classic; it has no duel table", {
+      roomCode: room.code,
+      rules: "classic",
+    });
+  }
+  const round = currentRoundOf(room);
+  if (!round) return fail("ROUND_NOT_FOUND", 404, "this room has no active round");
+  const parsed = gameDuel.parseSeatTable(raw);
+  if (!parsed.ok) {
+    return fail("BAD_SEAT_TABLE", 400, `seatTable is invalid (${parsed.reason})`, {
+      reason: parsed.reason,
+      ...(parsed.limit !== undefined ? { limit: parsed.limit } : {}),
+      ...(parsed.actual !== undefined ? { actual: parsed.actual } : {}),
+    });
+  }
+  const table = parsed.seatTable;
+  if (table && table.round !== round.round) {
+    return fail("STALE_TABLE", 409, "the table belongs to another segment (round mismatch)", {
+      round: round.round,
+      received: table.round,
+    });
+  }
+  const doc = gameRoom.seatTableWriteDocOf(table, member);
+  const at = atOf(now);
+  /**
+   * 「当前段还是它」的锁：回合是 1..N **连续追加**的（start 建 1、next 只 push +1），所以
+   * `rounds` 的数组长度就等于当前段号。`$size` 与 `rounds.round` 一起放进条件，与 nextRound 的
+   * 原子 push 撞上时只有一发成立 —— 晚到的那一发按 `STALE_TABLE` 回，不会把上一段的桌面
+   * 写到下一段头上（那种漂不会报错，只会在重连时看到一桌错卡）。
+   * ★ `members.$[m]` 用**显式 arrayFilters**，不用位置操作符 `$`：查询里同时有 `members` 与
+   *   `rounds` 两个数组条件时，`$` 绑到哪一个元素是**未定义**的（实测：第二个成员写入时
+   *   写进了第一个成员的 `seatTable`，回包 200、本人读回 null —— 零症状的数据串位）。
+   *   arrayFilters 直接把"这一行是我"钉死，与 submitEntry 的两条路同一个写法。
+   */
+  const updated = await GameRoom.findOneAndUpdate(
+    {
+      _id: room._id,
+      "members.userId": userId,
+      "rounds.round": round.round,
+      rounds: { $size: round.round },
+    },
+    { $set: { "members.$[m].seatTable": doc, lastSeenAt: at } },
+    { arrayFilters: [{ "m.userId": userId }], returnDocument: "after" },
+  );
+  if (updated) {
+    const freshMember = memberOf(updated, userId);
+    const freshRound = currentRoundOf(updated);
+    return {
+      ok: true,
+      round: round.round,
+      seatTable: freshMember && freshRound ? gameRoom.seatTableViewOf(freshMember, freshRound) : null,
+    };
+  }
+  // 没匹配上：房间可能刚翻了段（下一回合已经建出来），或这个人在另一发里退了房。重读按真实原因回话。
+  const fresh = await GameRoom.findById(room._id);
+  if (!fresh) return fail("ROOM_NOT_FOUND", 404, "no room with this code (wrong code, or it has expired)");
+  const freshRound = currentRoundOf(fresh);
+  if (!freshRound) return fail("ROUND_NOT_FOUND", 404, "this room has no active round");
+  if (freshRound.round !== round.round) {
+    return fail("STALE_TABLE", 409, "the table belongs to another segment (round mismatch)", {
+      round: freshRound.round,
+      received: table ? table.round : null,
+    });
+  }
+  if (!memberOf(fresh, userId)) return fail("NOT_IN_ROOM", 409, "you are not in this room", { roomCode: fresh.code });
+  return fail("TABLE_CONFLICT", 409, "could not write the table, please retry");
 }
 
 /**
@@ -1473,6 +1624,8 @@ async function markRoomOver(room, winners, now) {
 module.exports = {
   startRound,
   submitEntry,
+  // 桌面快照（duel，2026-11-29 补）：本人这一段的摆位，整份覆盖 + 段号校验
+  setSeatTable,
   getCurrent,
   // 历史回合 + 战绩（只读；全量、按 round 升序，见 getHistory 文件头）
   getHistory,

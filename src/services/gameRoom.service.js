@@ -123,6 +123,56 @@ function deckViewOf(deck) {
   };
 }
 
+/**
+ * 请求体里的「这一段桌面」→ **落库的形状**（在 App 的四个字段之外多存一份卡组指纹）。
+ * ★ 指纹（`deckId` / `deckHash`）是写那一刻的成员卡组，读的时候拿它判「这一桌还是不是这一局
+ *   那一副卡」（见 seatTableViewOf）—— 不对外下发。
+ * ★ null = 清空，原样落库（不存 null 之外的占位：读的时候 `!stored` 就是空桌）。
+ */
+function seatTableWriteDocOf(seatTable, member) {
+  if (!seatTable) return null;
+  return {
+    round: seatTable.round,
+    roles: seatTable.roles.slice(),
+    scene: seatTable.scene,
+    items: seatTable.items.map((entry) => ({ roleCardId: entry.roleCardId, itemCardId: entry.itemCardId })),
+    deckId: String(member?.deck?.id || ""),
+    deckHash: String(member?.deck?.hash || ""),
+  };
+}
+
+/**
+ * 落库的「这一段桌面」→ 对外的形状（**只回 App `DuelSeatSnapshot` 的四个字段**；不认就 null）。
+ *
+ * 「不认」有四种，**每一种都回 null、不报错**（App 拿空桌降级，别让重连卡在一张坏桌子上）：
+ *   ① 没有存过 / 被清空；
+ *   ② 段号对不上当前段（翻段之后旧桌面还在库里，读的时候一律作废）；
+ *   ③ 成员卡组认不出（`checkStoredDeck`：没有卡组 / 张数不够），或卡组指纹与写入那一刻不同；
+ *   ④ 存量 / 脏数据形状不对（roles 不是 4 格、items 缺字段）。
+ * ★ 「卡 id 在不在卡组里」判不了（服务端没有卡目录）：那一层由 App `restoreDuelSeat` 做，
+ *   它认不出就整份不还原 —— 服务端只保证「这桌卡是这个人、这一副卡组、这一段摆的」。
+ */
+function seatTableViewOf(member, round) {
+  const stored = member?.seatTable;
+  if (!stored || !round) return null;
+  if (Number(stored.round) !== Number(round.round)) return null;
+  const deck = member?.deck;
+  if (!deck || !deck.id || gameDuel.checkStoredDeck(deck).ok !== true) return null;
+  if (String(stored.deckId || "") !== String(deck.id) || String(stored.deckHash || "") !== String(deck.hash || "")) {
+    return null;
+  }
+  const roles = Array.isArray(stored.roles) ? stored.roles.map((id) => (typeof id === "string" && id ? id : null)) : [];
+  if (roles.length !== gameDuel.TABLE_ROLES) return null;
+  if (!Array.isArray(stored.items)) return null;
+  const items = [];
+  for (const entry of stored.items) {
+    if (!entry || typeof entry.roleCardId !== "string" || typeof entry.itemCardId !== "string") return null;
+    items.push({ roleCardId: entry.roleCardId, itemCardId: entry.itemCardId });
+  }
+  const scene = typeof stored.scene === "string" && stored.scene ? stored.scene : null;
+  return { round: Number(stored.round), roles, scene, items };
+}
+
 function sameId(a, b) {
   if (!a || !b) return false;
   return String(a) === String(b);
@@ -352,6 +402,13 @@ async function snapshotOf(room, { viewerId = null, now = Date.now() } = {}) {
   const duel = rules === "duel";
   const rounds = room.rounds || [];
   const current = rounds.length ? rounds[rounds.length - 1] : null;
+  /**
+   * 「我这一段」的桌面快照（duel，2026-11-29 补）：**只给本人**。
+   * ★ 观众 / 其他成员读到 `null`（不是他们的桌面、也不是"没有"），经典房连这个键都没有。
+   * ★ 段号用 `current`（当前段）判，与回合快照同一份判据（gameRound.currentRoundOf）。
+   */
+  const viewerMember = viewerId ? members.find((member) => sameId(member.userId, viewerId)) : null;
+  const seatTable = duel && viewerMember && current ? seatTableViewOf(viewerMember, current) : null;
   return {
     code: room.code,
     roomId: String(room._id),
@@ -417,6 +474,11 @@ async function snapshotOf(room, { viewerId = null, now = Date.now() } = {}) {
         joinedAt: isoOf(m.joinedAt),
       };
     }),
+    /**
+     * 这一段摆好的桌面（duel，2026-11-29 补）：**只有本人**有值，其余人 / 观众是 `null`。
+     * ★ 经典房**不出现这个键**（不是 null）—— 老玩法的快照逐字不变，反证测试钉着。
+     */
+    ...(duel ? { seatTable } : {}),
     canStart: Boolean(viewerId && sameId(viewerId, hostId) && blocked === null),
     startBlockedBy: blocked,
     createdAt: isoOf(room.createdAt),
@@ -1310,6 +1372,10 @@ module.exports = {
   deckInputOf,
   deckViewOf,
   sameDeck,
+  // 桌面快照（创意对对碰，2026-11-29 补）：`seatTableWriteDocOf` 落库形状（含卡组指纹），
+  // `seatTableViewOf` 是对外形状（只回 App 那四个字段，认不出 → null）。两个快照共用这一份判据。
+  seatTableWriteDocOf,
+  seatTableViewOf,
   // 判据（测试与回合引擎用；**别再实现一遍**）
   hostIdOf,
   visibilityOf,
