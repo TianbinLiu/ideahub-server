@@ -134,8 +134,10 @@ interface DuelSeatSnapshot {
 - 分支：`feat/duel-table-seats`（基于 `origin/main` 9b805e9）。
 - PR：**#168** —— https://github.com/TianbinLiu/ideahub-server/pull/168
   （**不 merge**：合并到 main 即自动部署，任务要求开好 PR 就停）。
-- CI：PR 上 `test` workflow（全量 jest + Redis 分支正证）的结论以 GitHub 的 PR checks 为准；
-  本地相关套件已全绿（§5）。
+- CI：**绿**。`test` workflow run
+  [46377353464](https://github.com/TianbinLiu/ideahub-server/actions/runs/46377353464)
+  （head `ba13489`）→ `jest` **pass（6m4s）**，run `conclusion: success`（2026-11-30T08:01:03Z）。
+  **没有 merge**（合并到 main 即自动部署，任务要求开好 PR 就停）。
 
 ## 7. 风险 / 没做（有意）
 
