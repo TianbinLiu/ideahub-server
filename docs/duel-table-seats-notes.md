@@ -132,8 +132,10 @@ interface DuelSeatSnapshot {
 ## 6. PR / CI
 
 - 分支：`feat/duel-table-seats`（基于 `origin/main` 9b805e9）。
-- PR：见 GitHub `TianbinLiu/ideahub-server` 上本分支的 PR（开好后把号码补在这里）。
-- CI：待 PR 开出后补 `gh pr checks` 结论。
+- PR：**#168** —— https://github.com/TianbinLiu/ideahub-server/pull/168
+  （**不 merge**：合并到 main 即自动部署，任务要求开好 PR 就停）。
+- CI：PR 上 `test` workflow（全量 jest + Redis 分支正证）的结论以 GitHub 的 PR checks 为准；
+  本地相关套件已全绿（§5）。
 
 ## 7. 风险 / 没做（有意）
 
