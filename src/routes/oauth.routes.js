@@ -1,4 +1,4 @@
-// src/routes/oauth.routes.js
+﻿// src/routes/oauth.routes.js
 //
 // 第三方登录：Google / GitHub 走 passport 的「跳转 → 回调」；QQ / 微信走原生 SDK 的一次性 code（见下面两段，形状不同别照抄）。
 //
@@ -16,6 +16,7 @@
 // ★ state 还要是签给**这一家**的（2026-10-20，生产验证 #119 后补的纵深防御）：签进去的 provider 与回调那一家对不上 =
 //   不是这一跳的 state —— 失败不回 App、成功不登录也不绑定（stateFromOtherProvider）。
 
+const { matchAppTarget } = require("../utils/appDeepLink");
 const crypto = require("crypto");
 const jwt = require("jsonwebtoken");
 const router = require("express").Router();
@@ -78,15 +79,9 @@ async function makeUniqueQqUsername() {
  * ★ 不配 APP_OAUTH_SCHEME 就整个特性关闭（返回空串，isAppTarget 恒 false），
  *   纯 Web 部署不会因为多了这段代码而多出一个可跳转的目标。
  */
-function appRedirectTarget() {
-  const scheme = String(process.env.APP_OAUTH_SCHEME || "").trim();
-  if (!/^[a-z][a-z0-9+.-]*$/i.test(scheme)) return "";
-  return `${scheme}://oauth`;
-}
-
+// 深链目标（可能不止一个 App）由 utils/appDeepLink 统一判断，规则只写在一处。
 function isAppTarget(next) {
-  const t = appRedirectTarget();
-  return !!t && String(next || "") === t;
+  return !!matchAppTarget(next);
 }
 
 function safeNextPath(next) {
@@ -196,8 +191,9 @@ function getAvailableOauthProviders() {
  *   只会让 App 侧多一个需要校验的输入。
  */
 function buildRedirect(nextPath, params) {
-  const app = isAppTarget(nextPath);
-  const url = app ? new URL(appRedirectTarget()) : new URL(`${getClientBase()}/oauth/callback`);
+  const target = matchAppTarget(nextPath);
+  const app = !!target;
+  const url = app ? new URL(target) : new URL(`${getClientBase()}/oauth/callback`);
   if (!app) url.searchParams.set("next", safeNextPath(nextPath));
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
