@@ -1,4 +1,4 @@
-﻿// src/routes/oauth.routes.js
+// src/routes/oauth.routes.js
 //
 // 第三方登录：Google / GitHub 走 passport 的「跳转 → 回调」；QQ / 微信走原生 SDK 的一次性 code（见下面两段，形状不同别照抄）。
 //
@@ -192,9 +192,18 @@ function getAvailableOauthProviders() {
  */
 function buildRedirect(nextPath, params) {
   const target = matchAppTarget(nextPath);
-  const app = !!target;
-  const url = app ? new URL(target) : new URL(`${getClientBase()}/oauth/callback`);
-  if (!app) url.searchParams.set("next", safeNextPath(nextPath));
+  if (target) {
+    // 回 App 时直接拼查询串：new URL("whalemobile://oauth") 再 set 参数会被规范化成
+    // "whalemobile://oauth/?…"，多出来的斜杠会让只认严格相等的客户端忽略整条结果。
+    const query = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== "") query.set(k, String(v));
+    }
+    const q = query.toString();
+    return q ? `${target}?${q}` : target;
+  }
+  const url = new URL(`${getClientBase()}/oauth/callback`);
+  url.searchParams.set("next", safeNextPath(nextPath));
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
   }

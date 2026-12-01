@@ -81,6 +81,15 @@ pm2 reload ecosystem.config.js      # cluster 模式下逐个替换，零停机
 pm2 env 0 | grep APP_OAUTH      # 0 = 实例 id，两个实例都应能看到
 ```
 
+## 回程地址不要多斜杠
+
+线上实测过一跳：`new URL("whalemobile://oauth")` 再 `searchParams.set()` 会被规范化成
+`whalemobile://oauth/?error=…`（多一个斜杠），而 App 只认严格相等的 `whalemobile://oauth`，
+于是「登完了、也回到 App 了，但 App 什么都不做」。
+
+现在 `buildRedirect` 回 App 时直接拼查询串，不再经过 URL 规范化；App 侧也放宽成
+「允许一个可选斜杠」，两种形状都收（`src/ideahub/oauth.ts` 的 `parseReturn`）。
+
 ## 验证（部署后必做）
 
 看回跳 state 里的 `next` 是不是我们传进去的那个：
