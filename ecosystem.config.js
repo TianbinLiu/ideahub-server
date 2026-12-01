@@ -46,6 +46,9 @@ module.exports = {
 
       env: {
         NODE_ENV: "production",
+        // 同时服务两个 App：启梦 App（ideahub://oauth）与鲸鲸启动 App（whalemobile://oauth）。
+        // 不填 whalemobile，鲸鲸启动 App 的 Google/GitHub 登录会回跳到网页版（见 docs/oauth-app-deeplink.md）。
+        APP_OAUTH_SCHEMES: "whalemobile",
       },
 
       // 日志：pm2 默认会把 cluster 各实例的日志合并，加上实例号便于排查
