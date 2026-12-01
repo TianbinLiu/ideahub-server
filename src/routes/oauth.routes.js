@@ -190,6 +190,7 @@ function getAvailableOauthProviders() {
  * ★ 回 App 时不再带 next：目标已经由 scheme 唯一确定，再塞一个站内路径进去
  *   只会让 App 侧多一个需要校验的输入。
  */
+// recheck-834cbe3: 回 App 的地址由字符串拼接，不经 URL 规范化（见 docs/oauth-app-deeplink.md）
 function buildRedirect(nextPath, params) {
   const target = matchAppTarget(nextPath);
   if (target) {
