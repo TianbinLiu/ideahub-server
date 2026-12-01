@@ -2095,7 +2095,7 @@ body `{ roles: [{ label, desc }] }`（**1~9 条**，见上面 `roles` 的铁则 
 
 | 方法 | 路径 | body / 说明 |
 |---|---|---|
-| POST | `/api/auth/register` | `{ username, email, password }`，password ≥ 6；冲突 409。**不接受 displayName**（controller 只解构 username/email/password/role），昵称要注册后补一次 profile |
+| POST | `/api/auth/register` | `{ username, email, password, code? }`，password ≥ 6；同邮箱 / 同用户名重复 409 `DUPLICATE`；同 IP 超限 429 `REGISTER_RATE_LIMITED`（见下面「注册加固（2026-11-30）」）；`code` 只在 `REGISTER_REQUIRE_OTP=on` 时需要。**不接受 displayName**（controller 只解构 username/email/password/role/code），昵称要注册后补一次 profile |
 | POST | `/api/auth/login` | `{ emailOrUsername, password }` —— 字段名不是 `account`；用户名和邮箱都能填 |
 | POST | `/api/auth/guest` | `{ guestKey, nickname? }`（`deviceId` 同义）→ 游客账号 + token，**幂等**。详见下面「游客账号（2026-11-29）」 |
 | POST | `/api/auth/guest/upgrade/start` | 游客 token。`{ mode:"email"\|"phone", email?\|phone? }` → 发验证码；被占用 409 `ACCOUNT_TAKEN` |
@@ -2109,10 +2109,61 @@ body `{ roles: [{ label, desc }] }`（**1~9 条**，见上面 `roles` 的铁则 
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/auth/capabilities` | 无需鉴权。服务端用 `detectRegion(req)` 认**请求的出口 IP**，返回 `{ region, country, emailPasswordEnabled, oauthEnabled, phoneEnabled, providers[] }`。大陆 IP 关掉 `oauthEnabled`（Google 在墙内点了只会转圈）；短信通道没真配则 `phoneEnabled=false`（不摆发不出码的死按钮）。可用 `AUTH_FORCE_OAUTH` / `AUTH_FORCE_OAUTH_IN_CN` 强制覆盖。**2026-11-29 起还返回游客能力位** `guestEnabled`（总开关）、`guestUpgrade: ["email","phone"]`（游客可绑定成正式账号的通道）与 `guests`（游客能做什么，见下面「游客账号」一节） |
+| GET | `/api/auth/capabilities` | 无需鉴权。服务端用 `detectRegion(req)` 认**请求的出口 IP**，返回 `{ region, country, emailPasswordEnabled, oauthEnabled, phoneEnabled, providers[] }`。大陆 IP 关掉 `oauthEnabled`（Google 在墙内点了只会转圈）；短信通道没真配则 `phoneEnabled=false`（不摆发不出码的死按钮）。可用 `AUTH_FORCE_OAUTH` / `AUTH_FORCE_OAUTH_IN_CN` 强制覆盖。**2026-11-29 起还返回游客能力位** `guestEnabled`（总开关）、`guestUpgrade: ["email","phone"]`（游客可绑定成正式账号的通道）与 `guests`（游客能做什么，见下面「游客账号」一节）。**2026-11-30 起还返回 `registerRequiresOtp`**（注册第二层开关，默认 false；true = App 必须先走邮箱验证码，见下面「注册加固」） |
 
 ★ **客户端不得自行判断地区**：判据（国家库 + 上面两个强制开关）全在服务端，两边各判一次
 必然分叉，而且客户端那份还能被随便改。探测失败就退到最小集（邮箱 + 密码）。
+
+### 注册加固（2026-11-30）
+
+`POST /api/auth/register` 分两层：**第一层默认生效、不改请求形状**（线上老 App 继续用
+`{ username, email, password }` 注册，行为与以前一致）；**第二层默认关**，打开后必须带邮箱验证码。
+
+**第一层（默认生效）：限流 + 去重**
+
+- 同 IP 每小时 `REGISTER_RATE_IP_HOUR` 次（默认 5）、每天 `REGISTER_RATE_IP_DAY` 次（默认 10）。
+  复用 `middleware/rateLimit.js`（Redis Lua 桶；Redis 不可用时回退进程内计数，多实例下配额会放宽）。
+- ★ **计的是注册请求次数（含 400 / 409 这类失败尝试），不是成功建号数。** User 表没有注册 IP
+  字段，事后无法按账号精确统计「这个 IP 今天建了几个号」；按请求计更严，也顺手挡住拿无效
+  请求试探的刷量。代价是同 IP 的失败尝试也占额度 —— CGNAT / 校园网误伤时把两个 env 往大调。
+- 超限（429，同时带 `Retry-After: <秒>` 响应头）：
+
+  ```json
+  {
+    "ok": false,
+    "code": "REGISTER_RATE_LIMITED",
+    "message": "Too many registration attempts from this network, try again later",
+    "details": { "retryAfter": 3210 }
+  }
+  ```
+
+  客户端按 `code` 单独提示「注册太频繁，稍后再试 / 换网络」，不要复用登录 / 评论的限流提示。
+- 同邮箱（大小写不敏感）/ 同用户名重复注册仍 **409**，`code: "DUPLICATE"`。状态码语义不变（App
+  一直按 409 提示「用户名或邮箱已被使用」）；2026-11 之前这条回包会把 code 填成 `SERVER_ERROR`，
+  本轮顺带修正成与状态码对得上的码。
+
+**第二层（默认关）：邮箱验证码**
+
+- env `REGISTER_REQUIRE_OTP`（默认 off / 没写），只认 on/off（也接受 true/false、1/0、yes/no）。
+  写了认不出的值，`npm run check:config` 报配置错误 —— 不能「运维以为打开了、实际一直没开」。
+- 打开后注册必须带 `code`：
+  1. `POST /api/auth/email/register/start`（`{ email, username, password }`，只发码、不建号）→
+  2. `POST /api/auth/register`（`{ username, email, password, code }`）→ `201 { ok, token, user }`。
+     验码复用 `/api/auth/email/register/verify` 同一个 `email_register` purpose 与 `verifyOtp`。
+- 缺 `code` → **403** `{ ok:false, code:"OTP_REQUIRED", message, details:{ startEndpoint:"/api/auth/email/register/start" } }`，
+  并在建号之前拒；码错 / 过期 / 重放 → 400 `VALIDATION_ERROR`（与 `/email/register/verify` 同一套文案）。
+- 验过码建出来的账号 `emailVerified=true`（与走 `/email/register/verify` 的账号同形）。
+- 能力位：`GET /api/auth/capabilities` 的 `registerRequiresOtp` 跟着 env 走，默认 `false`。
+
+**发布顺序（重要）**：第二层按「合入即安全、打开需运维决策」设计。打开之前必须确认线上 App
+已读 `capabilities.registerRequiresOtp` 并先走发码流程；老 App 不认这一位，服务端一打开，
+它的注册请求会全部拿到 403。关闭只需把 env 改回 off，不需要发版。
+
+| 部署状态 | 老 App（不发 code） | 新 App（读能力位） |
+|---|---|---|
+| 默认（`REGISTER_REQUIRE_OTP` 没写 / off） | 照旧 201 | 走老流程；能力位 false |
+| 打开（on）且 App 未支持 OTP | **403 `OTP_REQUIRED`**（注册不可用） | — |
+| 打开（on）且 App 已支持 OTP | 同上（老 App 无法注册） | 发码 → 带 code 注册 201 |
 
 ### 验证码（authOtp.routes）
 

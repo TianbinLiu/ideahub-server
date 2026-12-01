@@ -9,6 +9,16 @@ module.exports = {
   FORBIDDEN: "FORBIDDEN",
   DUPLICATE: "DUPLICATE",
   SERVER_ERROR: "SERVER_ERROR",
+  // 通用限流（middleware/rateLimit.js 的缺省 code）。注册加固起从字面量收进枚举，
+  // 值没变（一直是这个字符串），客户端按值判断的不受影响。
+  RATE_LIMIT_EXCEEDED: "RATE_LIMIT_EXCEEDED",
+  // ── 注册加固（2026-11-30）──────────────────────────────────────────────
+  // 第一层：同 IP 每小时 / 每天注册次数超限（429，带 Retry-After 与 details.retryAfter）。
+  // 与通用 RATE_LIMIT_EXCEEDED 分开：注册有独立的用户提示与处置（不是"慢一点"）。
+  REGISTER_RATE_LIMITED: "REGISTER_RATE_LIMITED",
+  // 第二层：REGISTER_REQUIRE_OTP=on 时注册缺邮箱验证码（403）。App 读到
+  // capabilities.registerRequiresOtp=true 却没走 OTP 流程时会拿到它。
+  OTP_REQUIRED: "OTP_REQUIRED",
   PUBLIC_LIMIT_EXCEEDED: "PUBLIC_LIMIT_EXCEEDED",
   OAUTH_NOT_LINKED: "OAUTH_NOT_LINKED",
   OAUTH_UNLINK_LAST_METHOD: "OAUTH_UNLINK_LAST_METHOD",
