@@ -3,19 +3,22 @@ const { register, login, me, setPassword, changePassword, logoutAllSessions, get
 const { guestLogin, guestUpgradeStart, guestUpgradeVerify } = require("../controllers/guest.controller");
 const { requireAuth } = require("../middleware/auth");
 const { rateLimit, loginRateLimit, userRateLimit } = require("../middleware/rateLimit");
+// 注册第一层的两道限流（同 IP 每小时 / 每天）；参数在 utils/registerPolicy 一处读，
+// 超限回 429 REGISTER_RATE_LIMITED + Retry-After（不只是通用的 RATE_LIMIT_EXCEEDED）。
+const { registerRateLimit } = require("../middleware/registerRateLimit");
 // 设备键解析 / hash 与 controller 同一处（明文设备键是登录凭据，不能进 Redis 桶名或日志）
 const { guestKeyFromBody, hashGuestKey } = require("../utils/guest");
 
 // 登录/注册此前完全无节流 —— 撞库零成本，且 bcrypt(cost 10) 的每次校验都是
 // 单线程 Node 上的 CPU 密集操作，爆破同时构成 CPU 放大 DoS（打的是自己的服务）。
 // loginRateLimit 同时按 IP 与按账号两个维度计数，见 middleware/rateLimit.js 的说明。
-// 注册按 IP 限，同样要照顾 NAT 后的真实用户（默认 30/小时，可用 REGISTER_RATE_MAX 调）。
-// 防批量注册的主力应该是邮箱/短信验证，限流只是粗粒度兜底。
-router.post("/register", rateLimit({
-  windowMs: 60 * 60 * 1000,
-  max: Number(process.env.REGISTER_RATE_MAX || 30),
-  scope: "register",
-}), register);
+//
+// ★ 注册限流（2026-11-30 加固，默认生效、不改请求形状）：
+//   同 IP 每小时 5 次、每天 10 次（REGISTER_RATE_IP_HOUR / REGISTER_RATE_IP_DAY 可调；
+//   计数按「注册请求」而不是「成功建号」，理由见 middleware/registerRateLimit.js）。
+//   防批量注册的主力本应是邮箱/验证码，这里只是粗粒度兜底 —— 第二层
+//   REGISTER_REQUIRE_OTP（默认关）见 utils/registerPolicy。
+router.post("/register", ...registerRateLimit(), register);
 router.post("/login", ...loginRateLimit("emailOrUsername"), login);
 router.get("/me", requireAuth, me);
 router.post("/set-password", requireAuth, setPassword);

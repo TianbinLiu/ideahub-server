@@ -42,6 +42,16 @@ function collectConfigProblems(env = process.env) {
     problems.push(`微信登录只配了一半（${wxId ? "有 WECHAT_APP_ID 缺 WECHAT_APP_SECRET" : "有 WECHAT_APP_SECRET 缺 WECHAT_APP_ID"}）`);
   }
 
+  // 注册第二层（2026-11-30）：REGISTER_REQUIRE_OTP 写错不能被静默当关 —— 运维以为打开了、
+  // 实际一直没打开，是「配了但没生效」里最坏的一类（第二层本来就是默认关的，肉眼分不出）。
+  // 解析规则只在 utils/registerPolicy.parseSwitch 一处；这里只多问一句「是不是认不出」。
+  const { parseSwitch } = require("../utils/registerPolicy");
+  if (env.REGISTER_REQUIRE_OTP && parseSwitch(env.REGISTER_REQUIRE_OTP) === null) {
+    problems.push(
+      `REGISTER_REQUIRE_OTP 写了认不出的值（"${env.REGISTER_REQUIRE_OTP}"）：只认 on/off（也接受 true/false、1/0、yes/no）`,
+    );
+  }
+
   // 火山 AK/SK（真人肖像授权 OpenAPI）也是可选特性——不配就整个关掉（端点 503）。
   // 但**半配**要报出来：只填一个，签名一定失败，而 app 里"扫码授权"入口照常亮着
   // （它只看端点在不在），用户点下去才拿到 502。同 QQ 那条的"配错了但能跑起来"。

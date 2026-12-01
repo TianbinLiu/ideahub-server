@@ -11,6 +11,11 @@ const { grantSignupBonus } = require("../services/points.service");
 const { countryOf, regionOf } = require("../utils/geo");
 // 游客总开关：能力位 guestEnabled 与 /api/auth/guest 的 503 读同一处（utils/guest 一处实现）
 const { guestAccountsEnabled } = require("../utils/guest");
+// 注册加固（2026-11-30）的开关与 OTP purpose 只从这一处读（见 utils/registerPolicy 文件头）
+const { registerRequiresOtp, REGISTER_OTP_PURPOSE } = require("../utils/registerPolicy");
+// 验证码校验与 /api/auth/email/register/verify 用**同一处**实现：发码走
+// /api/auth/email/register/start，注册端点只负责「带码时验一遍」。
+const { normEmail, verifyOtp } = require("../services/otp.service");
 
 function serializeAuthUser(user) {
   const guest = user.guest === true;
@@ -96,7 +101,7 @@ function getAvailableOauthProviders() {
 
 async function register(req, res, next) {
   try {
-    const { username: rawUsername, email, password, role } = req.body;
+    const { username: rawUsername, email, password, role, code } = req.body || {};
 
     if (!rawUsername || !email || !password) {
       res.status(400);
@@ -111,6 +116,28 @@ async function register(req, res, next) {
     //   而且表现是"打了 @ 没反应"，一个错都不报。
     const username = normalizeNewUsername(rawUsername);
 
+    // ── 第二层（默认关）：REGISTER_REQUIRE_OTP=on 时必须带邮箱验证码 ──────────────
+    // 发码不另开端点：仍走 /api/auth/email/register/start（它发的是同一个 purpose），
+    // 这里只把 code 交给与 /api/auth/email/register/verify 同一个 verifyOtp 校验。
+    // ★ target 必须 normEmail 归一：start 那边落库的是归一后的地址，这里拿原样大小写去
+    //   查会永远验不过（同一个邮箱换个大小写就变成"验证码错误"，最难查的那种）。
+    // ★ 缺码回 403 OTP_REQUIRED（App 据此切到 OTP 流程）；码本身不对 / 过期 / 尝试过多
+    //   仍是 verifyOtp 原来的 400 VALIDATION_ERROR + 人话 —— 与 email/register/verify
+    //   逐字一致，App 两边共用一份提示。
+    const requiresOtp = registerRequiresOtp();
+    if (requiresOtp) {
+      const otpCode = typeof code === "string" ? code.trim() : "";
+      if (!otpCode) {
+        throw new AppError({
+          code: CODES.OTP_REQUIRED,
+          status: 403,
+          message: "Email verification code is required",
+          details: { startEndpoint: "/api/auth/email/register/start" },
+        });
+      }
+      await verifyOtp({ target: normEmail(email), purpose: REGISTER_OTP_PURPOSE, code: otpCode });
+    }
+
     // ★★ 查重必须带 CI_COLLATION：username 是本 app 公开的 @ 句柄，不带 collation 的话
     //   "tianbinliu" 已存在时还能注册出 "TianbinLiu" —— 两个账号在界面上肉眼几乎分不出，
     //   而 @ 的补全面板会把它们并排列出来，这就是最省事的冒名手法。
@@ -123,8 +150,14 @@ async function register(req, res, next) {
     //   并发注册撞车时由它抛 E11000（下面的 catch 会转成 409）。
     const exists = await User.findOne({ $or: [{ username }, { email }] }).collation(CI_COLLATION);
     if (exists) {
-      res.status(409);
-      throw new Error("username or email already in use");
+      // 409 是这一条**从 2026-08 就有的语义**（App 按状态码提示"用户名或邮箱已被使用"），
+      // 这里只把 "res.status(409) + 普通 Error" 换成带 code 的 AppError：原来 errorHandler
+      // 会把 code 填成 SERVER_ERROR，客户端拿到「服务器错误 + 409」这种对不上的组合。
+      throw new AppError({
+        code: CODES.DUPLICATE,
+        status: 409,
+        message: "username or email already in use",
+      });
     }
 
     const passwordHash = await bcrypt.hash(password, 10);
@@ -135,6 +168,9 @@ async function register(req, res, next) {
       passwordHash,
       role: role === "company" ? "company" : "user", // Phase 2 先允许 user/company
       bio: "",
+      // 验过码 = 邮箱已验证（与 /api/auth/email/register/verify 建出来的账号同形）；
+      // 第二层关着时不写这一位，走 schema 默认 false —— 与老流程逐字相同。
+      ...(requiresOtp ? { emailVerified: true } : {}),
     });
 
     // 注册赠送虚拟点数（唯一的印钱口）。余额本身来自 User schema 的 default，
@@ -357,6 +393,11 @@ function getAuthCapabilities(req, res) {
     region,
     country,
     emailPasswordEnabled: true,
+    // 注册第二层开关（2026-11-30，默认 false）：true 时 App 必须先走邮箱验证码 ——
+    // POST /api/auth/email/register/start 发码，POST /api/auth/register 带 code。
+    // ★ 老 App 不认这一位就继续走无码流程，所以**服务端打开之前**要确认已发版的 App
+    //   读到 true 会切流程（打开顺序与回退见 docs/api-contract.md「注册加固」）。
+    registerRequiresOtp: registerRequiresOtp(),
     oauthEnabled: oauthEnabled && providers.length > 0,
     phoneEnabled,
     providers,

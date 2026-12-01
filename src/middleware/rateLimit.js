@@ -18,14 +18,21 @@
 //   5. Redis 后端 —— 为 pm2 cluster 铺路，见上。
 
 const redis = require("../config/redis");
+const CODES = require("../utils/errorCodes");
 
 const buckets = new Map();
 
 // 测试环境整体关闭：单元/集成测试会在几秒内跑出成百上千次请求，
 // 限流一开，测的就不再是业务逻辑而是限流器本身（且失败信息极具误导性——
 // 你会看到"创建悬赏返回 429"，完全看不出跟限流有关）。
-// 限流器自身的行为由 tests/rateLimit.spec.js 单独覆盖。
-const DISABLED = process.env.NODE_ENV === "test";
+// 限流器自身的行为由 tests/security.spec.js / tests/registerRateLimit.spec.js 单独覆盖。
+//
+// ★ RATE_LIMIT_IN_TEST 是给**某一份 spec 自己**用的口子（2026-11-30）：注册那两道限流
+//   除了中间件本身，还要证明路由真的把它们挂上了 —— 只有让 app 在 test 下也走进限流器
+//   才测得到。由该 spec 在 require app 之前设成 "1"、在 afterAll 里删掉；默认不设，
+//   所以其余 spec 的行为一个字节没变（不删的话后面所有会注册账号的 spec 都会撞 429，
+//   而且是"看起来像业务错"的那种失败，所以这个变量只该出现在一个文件里）。
+const DISABLED = process.env.NODE_ENV === "test" && process.env.RATE_LIMIT_IN_TEST !== "1";
 
 /** 每这么多次请求做一轮过期清理（惰性 GC，避免常驻 setInterval） */
 const SWEEP_EVERY = 500;
@@ -82,8 +89,19 @@ function clientIp(req) {
  *                                   否则会共用同一个计数器互相干扰
  * @param {Function} [opts.keyFor]   (req) => string|null，返回附加维度（如账号名）。
  *                                   返回 null 表示这一维度不适用，跳过。
+ * @param {string}   [opts.code]     超限回包的 code，默认 RATE_LIMIT_EXCEEDED。
+ *                                   注册那道给 REGISTER_RATE_LIMITED，App 据此说"注册太频繁"
+ *                                   （与登录/通用接口共用码的话客户端分不出该怎么提示）。
+ * @param {string}   [opts.message]  超限回包的人话，默认 Too many requests, slow down
  */
-function rateLimit({ windowMs = 60 * 1000, max = 10, scope = "default", keyFor = null } = {}) {
+function rateLimit({
+  windowMs = 60 * 1000,
+  max = 10,
+  scope = "default",
+  keyFor = null,
+  code = CODES.RATE_LIMIT_EXCEEDED,
+  message = "Too many requests, slow down",
+} = {}) {
   if (DISABLED) return (req, res, next) => next();
 
   /** 超限时的统一响应 */
@@ -91,8 +109,8 @@ function rateLimit({ windowMs = 60 * 1000, max = 10, scope = "default", keyFor =
     res.setHeader("Retry-After", String(retryAfterSec));
     return res.status(429).json({
       ok: false,
-      code: "RATE_LIMIT_EXCEEDED",
-      message: "Too many requests, slow down",
+      code,
+      message,
       details: { retryAfter: retryAfterSec },
     });
   }
