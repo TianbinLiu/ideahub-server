@@ -5,8 +5,7 @@ const bcrypt = require("bcryptjs");
 const User = require("../models/User");
 const { signToken } = require("../utils/jwt");
 const { badRequest } = require("../utils/http");
-const { normEmail, createOtp, verifyOtp } = require("../services/otp.service");
-const { sendEmailOtp } = require("../services/email.service");
+const { normEmail, createOtp, sendOtpEmail, otpDeliveryFailed, verifyOtp } = require("../services/otp.service");
 const { sendPhoneOtp, checkPhoneOtp } = require("../services/sms.service");
 const { grantSignupBonus } = require("../services/points.service");
 // 用户名长度上限：与 @提及的令牌上限同源（utils/username.js）。
@@ -43,11 +42,12 @@ async function emailRegisterStart(req, res, next) {
     if (exists) badRequest("username or email already in use");
 
     // 发 OTP
-    const { code } = await createOtp({ target: e, purpose: "email_register" });
-    await sendEmailOtp({ to: e, code });
+    const { code, tokenId } = await createOtp({ target: e, purpose: "email_register" });
+    await sendOtpEmail({ tokenId, to: e, code });
 
-    // 注意：这里不创建用户，只返回 ok
-    res.json({ ok: true });
+    // requestId = 这条 OtpToken 的 id。客户端拿它轮询退信状态（GET /email/otp/status），
+    // 读到 deliveryFailed=true 就提示「邮件可能没收到，点此重发」。老客户端忽略这个字段即可。
+    res.json({ ok: true, requestId: String(tokenId) });
   } catch (err) {
     next(err);
   }
@@ -106,12 +106,19 @@ async function emailResetStart(req, res, next) {
 
     // 不泄露用户是否存在：如果用户存在则发送 OTP；否则仍返回 ok
     const user = await User.findOne({ email: e }).lean();
+    let requestId = null;
     if (user) {
-      const { code } = await createOtp({ target: e, purpose: "email_reset" });
-      await sendEmailOtp({ to: e, code });
+      const { code, tokenId } = await createOtp({ target: e, purpose: "email_reset" });
+      await sendOtpEmail({ tokenId, to: e, code });
+      requestId = String(tokenId);
+    } else {
+      // ★ 不存在也回一个**形状合法但查不到**的 requestId：直接回 null / 不回这一位，
+      //   客户端与抓包的人就能靠"有没有 requestId"判断这个邮箱是不是注册用户 ——
+      //   reset/start 本来刻意不透露这件事（见上面那行注释）。
+      requestId = crypto.randomBytes(12).toString("hex");
     }
 
-    res.json({ ok: true });
+    res.json({ ok: true, requestId });
   } catch (err) {
     next(err);
   }
@@ -145,6 +152,20 @@ async function emailResetVerify(req, res, next) {
 
     const token = signToken(user);
     res.json({ ok: true, token, user: { id: user._id, username: user.username, email: user.email, role: user.role } });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// GET /api/auth/email/otp/status?requestId=…（2026-12-02）
+// 发码之后客户端轮询这一个：`deliveryFailed:true` = Resend 回了 email.bounced，这封信
+// 基本到不了用户手里，界面该提示「邮件可能没收到，点此重发」。
+// ★ 不按 email 查（那等于给了一个"这个邮箱最近有没有发过码"的探测器），只认 start 回包
+//   里那张 requestId；查不到 / 过期 / 已用掉一律 false，不区分原因。
+async function emailOtpStatus(req, res, next) {
+  try {
+    const deliveryFailed = await otpDeliveryFailed(req.query.requestId);
+    res.json({ ok: true, deliveryFailed });
   } catch (err) {
     next(err);
   }
@@ -226,6 +247,7 @@ module.exports = {
   emailRegisterVerify,
   emailResetStart,
   emailResetVerify,
+  emailOtpStatus,
   phoneLoginStart,
   phoneLoginVerify,
 };

@@ -4960,6 +4960,126 @@ BAD_SEAT_TABLE` + `reason` 且库里不动；卡组指纹漂了 / 存量脏数�
 `404 ROUND_NOT_FOUND`。
 
 
+## Resend 邮件事件回调（`POST /api/webhooks/resend`，2026-12-02）
+
+生产用 Resend 发验证码邮件。这条端点接它的 webhook，把退信 / 投诉从「只在 Resend 面板可见」
+变成服务端有记录、有告警、还能回连到那条 OTP token。
+
+### 端点与验签
+
+- `POST /api/webhooks/resend`，免登录（Resend 服务器没有用户 token）。
+- Resend 用 **Svix** 签名：三个请求头 `svix-id` / `svix-timestamp` / `svix-signature`，
+  密钥是 `RESEND_WEBHOOK_SECRET`（Resend 面板 → Webhooks → 这条 webhook → **Signing Secret**，
+  形如 `whsec_…`）。**不是** `RESEND_API_KEY`。
+- 验签走官方 `svix` 库（`new Webhook(secret).verify(rawBody, headers)`），不自己实现 HMAC；
+  时间戳容忍 ±5 分钟（库的默认值），恒定时间比较。为什么用库：签名方案里的 v1 前缀、多签名
+  空格分隔、时间戳双向容忍、timing-safe 比较，任何一处抄错都是**静默**的安全问题。
+- **必须用原始请求体验签**：`src/app.js` 在全局 `express.json()` 之前给这条路径挂了
+  `express.raw`，先 JSON.parse 再 stringify 会改空白/转义，签名当场对不上。
+- 失败语义：
+
+| 情况 | 状态 | code |
+|---|---|---|
+| 没配 / 配错 `RESEND_WEBHOOK_SECRET` | 503 | `WEBHOOK_NOT_CONFIGURED` |
+| 缺头 / 签名不匹配 / 时间戳超出 ±5 分钟 | 401 | `INVALID_SIGNATURE` |
+| 签名对但 body 不是合法 JSON | 400 | `VALIDATION_ERROR` |
+| 正常 / 重复投递 / 不认识的事件 | 200 | — |
+
+★ 缺 secret 时**拒绝一切请求**（没有"开发模式放行"），发信本身不受影响。
+★ 不按 IP 限流：Resend 的重试是从它自己的出口来的，限流只会把重试打成失败；入口门槛就是签名。
+
+### 事件
+
+面板里只勾这四类（其它事件（`opened` / `clicked` / `sent` …）即使推来也回 200 忽略、不落库，
+避免 Resend 对一条我们永远不处理的事件无限重试）：
+
+| 事件 | 含义 | 处理 |
+|---|---|---|
+| `email.delivered` | 已投递到收件服务器 | 落库 + info 日志 |
+| `email.bounced` | 收件服务器**永久拒收** | 落库 + **error 日志** + 对应 `OtpToken.deliveryFailed=true` |
+| `email.complained` | 已投递，但被收件人标为垃圾 | 落库 + **error 日志**（不标 `deliveryFailed`：信是到了的） |
+| `email.delivery_delayed` | 临时问题导致延迟 | 落库 + warn 日志 |
+
+字段取自 Resend payload（2026-12-02 按官方文档核对）：
+`{ type, created_at, data: { email_id, to[], subject, bounce?: { type, subType, message } } }`。
+
+### 幂等
+
+- 唯一键 = **`(emailId, event)`**：重复投递（Resend 重试 / 面板 replay / 我们回了 200 但
+  对方没收到）只落一行；第二次回 `200 { duplicate: true }`，也不再重复刷告警日志。
+- 同一封邮件的不同事件各留一行（`delivered` 之后再来 `bounced` / `complained` 是真实序列）。
+- OTP 回连**不看新不新**：重复投递时也会再执行一次 `deliveryFailed` 标记 —— 幂等的是结果，
+  不是"做过就跳过"（上一次可能在落库与标记之间失败了）。
+
+### 落库（集合 `emailEvents`）
+
+每行只存元数据：
+
+| 字段 | 说明 |
+|---|---|
+| `emailId` | Resend 的 `data.email_id` |
+| `to` | 收件人数组（真实地址；只有日志里才脱敏） |
+| `subject` | 主题 |
+| `event` | 上面四类之一 |
+| `bounceType` | 退信类型，形如 `Permanent/Suppressed`（type/subType 拼起来 —— Suppressed 与 MailboxFull 的处置不同，只留 Permanent 会把它们混成一种） |
+| `reason` | 退信原因（`bounce.message`） |
+| `createdAt` | Resend 的 `created_at`（缺失时用收到的时间） |
+
+★ **不落邮件正文 / HTML / 验证码**：验证码就在正文里，落库等于把一次性口令变成长期可查的
+明文。服务只从 payload 里挑上面这几格写，模型也只会收这几格
+（`tests/resendWebhook.spec.js` 钉着「payload 里塞的 html / text / 6 位码一个字都不进库」）。
+
+### 告警与脱敏
+
+- `bounced` / `complained` 打一行 **error**：
+  `[RESEND-EVENT] event=email.bounced emailId=… to=l***@gmail.com bounceType=Permanent/Suppressed`。
+  以后接告警就按前缀 `[RESEND-EVENT]` + error 级别抓。
+- 收件人一律脱敏成 `l***@gmail.com`（本地部分只留首字符、域名保留）。日志里**不带 `reason`**：
+  Resend 的 `bounce.message` 常把收件人地址原样带出来，它只留在库里给人工排查。
+- 其它事件用同一前缀：delayed 是 warn，delivered 是 info。
+
+### 回连 OTP 与用户侧提示
+
+- `OtpToken` 新加两位（都可选）：
+  - `emailId`：发信那一拍从 `POST https://api.resend.com/emails` 回包拿到的 id
+    （`services/otp.service.sendOtpEmail`），只对走 Resend 的邮箱验证码有值；dev 通道 /
+    短信 / 本功能上线前的老 token 没有。
+  - `deliveryFailed`：`email.bounced` 命中同 `emailId` 的 token 时置 `true`。
+- `POST /api/auth/email/register/start`、`POST /api/auth/email/reset/start` 与游客升级的
+  邮箱 `start` 回包新增 `requestId`（= 那条 OtpToken 的 `_id`）。reset 在「邮箱不存在」那一支
+  回一个**查不到的随机 id**，否则抓包的人能靠「有没有 requestId」反推这个邮箱是不是注册用户。
+- 客户端在验证码页轮询：
+
+  `GET /api/auth/email/otp/status?requestId=<requestId>` → `{ ok: true, deliveryFailed: boolean }`
+
+  读到 `true` 就提示「邮件可能没收到，点此重发」并给重发入口。查不到 / 已过期 / 已用掉 /
+  形状不对都回 `false`（不区分原因）。**不按邮箱查** —— 那等于给了一个「这个邮箱最近有没有
+  发过码」的探测器。
+- 服务端不改验码逻辑：`deliveryFailed` 只是提示；用户如果其实收到了码，照常能验过。
+- 老客户端不认 `requestId` 会直接忽略，行为不变。
+
+### 生产注册 webhook（主人操作）
+
+前置：这一版已部署（PR 合并即部署）；生产 `.env` 里已有 `RESEND_API_KEY` / `EMAIL_FROM`。
+
+1. Resend 面板 → **Webhooks** → **Add Webhook**：
+   - URL 填 `https://api.ideahubs.org/api/webhooks/resend`（必须 HTTPS、不要尾斜杠）；
+   - 事件只勾这四类：`email.delivered`、`email.bounced`、`email.complained`、`email.delivery_delayed`。
+2. 建好后打开这条 webhook，复制 **Signing Secret**（`whsec_…`，不是 API key；
+   不要贴进聊天 / 工单 / 文档）。
+3. 服务器 `/var/www/ideahub-server/.env` 追加一行 `RESEND_WEBHOOK_SECRET=whsec_…`
+   （权限保持 600），以 deploy 用户跑 `pm2 reload ecosystem.config.js --update-env` 让两个实例
+   都读到；`npm run check:config` 仍通过。
+4. 验证：面板里找一条历史事件 **Replay**（或发一封真实测试邮件），然后看
+   - 服务端日志出现 `[RESEND-EVENT]` 行；
+   - `emailEvents` 多一行，`emailId` / `event` 对得上；
+   - 若是 `bounced` 且能对上一条新发的 OTP，`otptokens.deliveryFailed=true`，
+     `GET /api/auth/email/otp/status?requestId=…` 回 `deliveryFailed:true`。
+5. 回滚：停用 / 删掉面板里这条 webhook 即可（`.env` 留空会让端点回 503 拒绝一切回调）。
+   ⚠ Resend 对持续失败的端点会**自动停用**并发邮件通知 —— 503 是"看得见的失败"，
+   比静默接收未验签事件安全。
+
+
 ## 客户端接入约定
 
 - `app/src/api/client.ts` 统一封装：`API_BASE`（`VITE_API_BASE`，缺省时走本地 IndexedDB 离线模式）、

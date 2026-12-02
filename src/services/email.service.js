@@ -43,7 +43,11 @@ async function sendEmail({ to, subject, html, text }) {
       console.error("[RESEND] send failed", res.status, body);
       badRequest("Failed to send email", { provider: "resend", status: res.status, text: body });
     }
-    return { ok: true, provider: "resend" };
+    // ★ 把 Resend 的 email id 带回去（2026-12-02）：OTP 要拿它当退信回连的钥匙
+    //   （OtpToken.emailId ← webhook 的 data.email_id）。回包读不出来不算失败 ——
+    //   信已经发出去了，只是这条退信以后找不回 token。
+    const data = await res.json().catch(() => ({}));
+    return { ok: true, provider: "resend", id: typeof data?.id === "string" ? data.id : "" };
   }
 
   badRequest("Unsupported email provider");

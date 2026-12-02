@@ -1601,7 +1601,8 @@ CORS → Body Parser → Session → Passport → 路由 → 错误处理
 - `NarrationFreeUsage.js` - 剪辑页配音免费额度的计数器（2026-10-08，`services/narrationFree`）：一行 = 一个账号一个 UTC 日已经占掉几个字符（`{userId, day}` 唯一索引，额度的「够才加」靠在它上面做条件 upsert —— 不数流水：先查再放冲得破上限、在途的那几发也数不到）；`expireAt` TTL 3 天。只是计数器不是账，对账看 `TokenLedger` 的 `narration_free`
 - `ArkImageGroup.js` - 一组「组图」出图任务（`services/arkImageGroup`）：model（客户端发来的 id）/ upstreamModel（真发给方舟的接班型号，只为对账、不回给客户端，2026-10-10）/ images（index = 第几个镜头，被审核拦下的那一张不在里面）/ failures / prepaid / took（预扣从哪两桶扣的，一张没拿到时按它原样全退）/ charged / interrupted；`{userId}` 在 `status: "running"` 上的**部分唯一索引** = 同一个人同时只画一组（并发两发只有一发建得出来、输的那一发一分钱没动）；48h TTL（方舟链接 24 小时失效）
 - `Interest.js` - 公司兴趣表达
-- `OtpToken.js` - 邮箱验证码
+- `OtpToken.js` - 邮箱验证码（2026-12-02 加 `emailId`：发信那一拍记下 Resend 回包的邮件 id，webhook 按它回连；`deliveryFailed`：webhook 报 bounced 时置真，客户端提示「邮件可能没收到，点此重发」）
+- `EmailEvent.js` - **Resend 邮件事件**（2026-12-02，集合 `emailEvents`）：`{ emailId, to[], subject, event, bounceType, reason, createdAt }` 一行 = 一封邮件的某一类事件；`(emailId, event)` 唯一索引 = 幂等键。★ 只存事件元数据，**不落邮件正文 / HTML / 验证码**；`bounceType` 是 `Permanent/Suppressed` 这种 type/subType 拼接
 - `AiJob.js` - AI评审任务队列
 - `PointsLedger.js` - 虚拟点数账本（只追加的记账分录；`user:null` = 悬赏托管账户）
 - `BranchVideo.js` - 分支视频作品（ideahub-app「卡片工坊」发布的成片）。2026-09-07 加三个字段：`revision`（回炉次数，同时是**乐观并发的唯一支点**）、`revisedAt`、`assetUrls`（这条作品占用的全部云端地址，摊平成带索引的数组，供 in-use 反查 —— `branchTree.nodes` 是 Map，按点号路径查永远拿到空）
@@ -1642,7 +1643,8 @@ CORS → Body Parser → Session → Passport → 路由 → 错误处理
 **16个路由模块**:
 - `health.routes.js` - 健康检查
 - `auth.routes.js` - 邮箱密码认证、当前用户状态、登录能力探测、已登录设密码；2026-11-29 起同前缀下还有游客登录 `POST /guest` 与升级绑定 `POST /guest/upgrade/{start,verify}`（IP + 设备键 / 账号两级限流）
-- `authOtp.routes.js` - OTP验证
+- `authOtp.routes.js` - OTP验证；2026-12-02 起多一条 `GET /email/otp/status?requestId=`（发码回退状态：只回 `{ deliveryFailed }`，按 requestId 查、不按邮箱查）
+- `webhooks.routes.js` - **第三方服务端回调**（2026-12-02）：`POST /api/webhooks/resend` 接 Resend 邮件事件。免登录，安全全压在 Svix 验签上（缺 secret 503 / 签名错 401）；原始字节由 `app.js` 在全局 `express.json()` 之前挂的 `express.raw` 提供。业务逻辑在 `services/resendWebhook.service.js`
 - `oauth.routes.js` - OAuth（登录 + 显式第三方账号绑定/解绑；不再按 email 自动并号；**2026-10-15** 发起时 `?state=` 带的 App 一次性 state（8～128 位 URL 安全字符，不合形状当没带）签进 OAuth state 的 `app` 字段，成功 / 失败的回跳都回带 `state=`（网页 `/oauth/callback?…` 与深链 `ideahub://oauth?…` 两种落点），App 对不上就丢 —— 手机上任何 App 都发得出 `ideahub://oauth?token=…` 换掉登录态；**2026-10-19** 起 Google / GitHub 回调不再用写死的 `failureRedirect`（它不看 state，App 发起的失败只能落官网），改用 passport 自定义回调 `oauthCallback`：取消授权 / provider 报错 / 换 token 失败 / 我们的 state 过期都从 `failBack` 一处出去 —— 签名对（含过期）且签进去的 next 是 App 深链的回 `ideahub://oauth?error=oauth_failed&…&state=<app>`，网页发起的与签名不对的照旧经 `/oauth/fail` 落官网、不回带；**2026-10-20** 签进 state 的 provider 与回调那一家对不上（`stateFromOtherProvider`）= 不是这一跳的 state：失败不回 App、成功不登录不绑定，没写 provider 的照旧认；GitHub 坏 code 那种「换 token 回 2xx 却没有 access_token」的裸 Error（`isNoAccessTokenError`，只认 passport-oauth2 那一句）只记一行、不落堆栈）
 - `clientEvents.routes.js` - **App 自报的客户端事件**（2026-10-15）：`POST /api/client-events { kind: render-error|unhandled-rejection|update-failed|idb-dataloss|boot-blocked, version, where?, name? }` → 204；免登录（白屏与开机被拦发生在登录之前）、按 IP 10 次/分钟（429）、**只写一行 `[client-event]` 日志**（控制字符剥掉），不落库、不读账号、不做判断（与 `X-App-Version` 同一条纪律）—— 2.51～2.55 的白屏发了五天服务端零痕迹；`GET /api/ark/health` 的 `clientEvents: true` 是能力位，App 见不到就不发
 - `videoZone.routes.js` - **出片地区**（2026-10-26）：`GET /api/video/zone` → `{ ok, v: 1, zone: cn|intl|blocked, country, providers, gate }`；免登录（optionalAuth，开机就要问、在登录之前）、`Cache-Control: no-store`（地区跟着出口 IP 走，开关 VPN 会在会话中途变）、限流约 60 次/分钟（登录按账号、游客按 IP —— 不用 aiRateLimit：它对游客回 null = 不限）；`providers` = 此刻对这个请求放行哪几家，**跟着 gate 走**（`config/videoRegion.offeredProviders`：on = 政策 `ZONE_UPSTREAMS` ∩ 这台服务器接着的上游，MiniMax 连站一起算、海外只准国际站；off / observe = 配了的全部几家、不看地区），App 只照它摆档；`/api/ark/health` 的 `videoZone: true` 是能力位（只放「有没有」，不放地区本身）；`minimax` 一个名字管 MiniMax 的全部出片（真人档 + H3 三档，同一个站、门禁同一个答案），App 摆 H3 三档 = `providers` 有 `minimax` **且** `/api/ark/health` 的 `minimaxV2` 为真（2026-10-26；不在这个回包里另报一位 minimaxV2）
@@ -1690,8 +1692,9 @@ CORS → Body Parser → Session → Passport → 路由 → 错误处理
 ---
 
 #### `server/src/services/`
-- `email.service.js` - 邮件发送：通用 `sendEmail({to, subject, html, text})`（Resend / dev 打日志）+ `sendEmailOtp`
-- `otp.service.js` - OTP生成/验证
+- `email.service.js` - 邮件发送：通用 `sendEmail({to, subject, html, text})`（Resend / dev 打日志）+ `sendEmailOtp`；2026-12-02 起 Resend 回包里的 email id 也带回来（OTP 靠它回连退信）
+- `otp.service.js` - OTP生成/验证；`sendOtpEmail` 发信后把 Resend 的 email id 写进 `OtpToken.emailId`（写失败只记日志、不让发信看起来失败），`otpDeliveryFailed` 供退信提示端点查一个布尔
+- `resendWebhook.service.js` - **Resend webhook 的验签与事件处理（唯一实现）**（2026-12-02）：用官方 `svix` 库验 `svix-id`/`svix-timestamp`/`svix-signature`（原始字节、±5 分钟、恒定时间比较；谁都不自己写 HMAC）；四类事件（delivered / bounced / complained / delivery_delayed）按 `(emailId, event)` 幂等落 `emailEvents`；bounced/complained 打 `[RESEND-EVENT]` error 日志（收件人脱敏成 `l***@gmail.com`）；bounced 回连 `OtpToken` 标 `deliveryFailed`。缺 `RESEND_WEBHOOK_SECRET` 时整条端点 503、拒绝一切未验签事件
 - `guest.service.js` - 游客账号的找/建/续期/过期重建（2026-11-29）：`guestKeyHash` 唯一索引兜底并发（撞 E11000 回读赢家）、过期只摘设备键不删数据、升级过的账号保留设备键绑定（同设备再用 /guest 回同一个正式账号）
 - `notification.service.js` - 通知创建
 - `aiReview.service.js` - AI评审队列

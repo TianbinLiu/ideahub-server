@@ -22,8 +22,7 @@ const CODES = require("../utils/errorCodes");
 const { badRequest } = require("../utils/http");
 const { signToken } = require("../utils/jwt");
 const { normalizeNewUsername, CI_COLLATION } = require("../utils/username");
-const { normEmail, createOtp, verifyOtp } = require("../services/otp.service");
-const { sendEmailOtp } = require("../services/email.service");
+const { normEmail, createOtp, sendOtpEmail, verifyOtp } = require("../services/otp.service");
 const { sendPhoneOtp, checkPhoneOtp } = require("../services/sms.service");
 const { grantSignupBonus } = require("../services/points.service");
 const { SIGNUP_GRANT_POINTS } = require("../config/points");
@@ -155,14 +154,17 @@ async function guestUpgradeStart(req, res, next) {
     const want = upgradeTargetOf(req.body);
     await assertTargetFree(want, req.user._id);
 
+    let requestId = null;
     if (want.mode === "email") {
-      const { code } = await createOtp({ target: want.target, purpose: want.purpose });
-      await sendEmailOtp({ to: want.target, code });
+      const { code, tokenId } = await createOtp({ target: want.target, purpose: want.purpose });
+      await sendOtpEmail({ tokenId, to: want.target, code });
+      // 客户端拿它轮询退信状态（与注册 / 重置共用 GET /api/auth/email/otp/status）
+      requestId = String(tokenId);
     } else {
       await sendPhoneOtp({ phone: want.target, purpose: want.purpose });
     }
 
-    res.json({ ok: true, mode: want.mode, cooldown: cooldownSeconds() });
+    res.json({ ok: true, mode: want.mode, cooldown: cooldownSeconds(), ...(requestId ? { requestId } : {}) });
   } catch (err) {
     next(err);
   }

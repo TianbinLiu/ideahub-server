@@ -105,6 +105,11 @@ app.use("/api/runway", jsonGate);
 // 与下面的挂载同一个开关：不开就连这道闸也不挂。
 if (process.env.TUTOR_ENABLED === "true") app.use("/api/tutor", jsonGateWith(process.env.TUTOR_TEXT_JSON_LIMIT || "8mb"));
 
+// Resend 邮件事件回调（2026-12-02）：**必须在全局 express.json() 之前**按原始字节解析 ——
+// Svix 签名是对请求体原文算的，先解析成 JSON 再 stringify 会改空白/转义，验签当场失败。
+// 只挂这一条精确路径；拿到的是 Buffer（见 services/resendWebhook.service.verifyResendWebhook）。
+app.use("/api/webhooks/resend", express.raw({ type: "*/*", limit: "1mb" }));
+
 app.use(express.json({ limit: "1mb" }));
 app.use(helmet({
   crossOriginResourcePolicy: { policy: "cross-origin" }
@@ -145,6 +150,11 @@ app.use("/api/client-events", require("./routes/clientEvents.routes"));
 // 出片地区（2026-10-26）：GET /api/video/zone —— 这次请求按哪个地区算、这台服务器在这个地区给得出哪几家视频供应商。
 // 免登录（开机就要决定摆哪几档，在登录之前）、no-store；App 先看 /api/ark/health 的 videoZone 能力位再来问
 app.use("/api/video", require("./routes/videoZone.routes"));
+
+// 第三方服务端回调（2026-12-02）：目前只有 Resend 邮件事件 `POST /api/webhooks/resend`。
+// 免登录（Resend 服务器没有用户 token），入口安全压在 Svix 验签上；缺 secret 整条端点 503。
+// 原始字节解析器挂在上面的 express.json() 之前（那条注释说明了为什么）。
+app.use("/api/webhooks", require("./routes/webhooks.routes"));
 
 // ── 游客闸（2026-11-29 游客账号；主人口径：**游客只能点击手机入口去浏览视频**）──────────
 // 三道闸，判定实现只有 middleware/guest.js 一份；名单集中在这里，一眼能审：

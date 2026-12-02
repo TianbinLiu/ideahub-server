@@ -12,6 +12,11 @@ module.exports = {
   // 通用限流（middleware/rateLimit.js 的缺省 code）。注册加固起从字面量收进枚举，
   // 值没变（一直是这个字符串），客户端按值判断的不受影响。
   RATE_LIMIT_EXCEEDED: "RATE_LIMIT_EXCEEDED",
+  // ── 第三方回调（2026-12-02 Resend webhook）────────────────────────────
+  // 缺 / 配错 RESEND_WEBHOOK_SECRET：整条端点不可用（503），拒绝一切未验签事件。
+  WEBHOOK_NOT_CONFIGURED: "WEBHOOK_NOT_CONFIGURED",
+  // Svix 签名缺失 / 不匹配 / 时间戳超出 ±5 分钟（401）。
+  INVALID_SIGNATURE: "INVALID_SIGNATURE",
   // ── 注册加固（2026-11-30）──────────────────────────────────────────────
   // 第一层：同 IP 每小时 / 每天注册次数超限（429，带 Retry-After 与 details.retryAfter）。
   // 与通用 RATE_LIMIT_EXCEEDED 分开：注册有独立的用户提示与处置（不是"慢一点"）。
