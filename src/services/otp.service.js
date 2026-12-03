@@ -3,6 +3,7 @@
 const crypto = require("crypto");
 const OtpToken = require("../models/OtpToken");
 const { badRequest, otpCooldown } = require("../utils/http");
+const { sendEmailOtp } = require("./email.service");
 
 function normEmail(email) {
   return String(email || "").trim().toLowerCase();
@@ -59,6 +60,41 @@ async function createOtp({ target, purpose }) {
   return { code, tokenId: token._id };
 }
 
+/**
+ * 发 OTP 邮件，并把 Resend 回包的 email id 写回这条 token（2026-12-02）。
+ * 发信仍然只走 email.service（所有邮件从那一个出口出去）；这里多做的只有"把 id 记下来"。
+ *
+ * ★ 写 emailId 失败**不抛**：信已经发出去了，这时候让请求失败，用户会以为没发出去、
+ *   再点一次又撞 60 秒冷却。代价只是这封信以后退信时找不到 token（依赖 webhook 的
+ *   bounce → deliveryFailed 那条提示），所以打一行 error 让人看得见。
+ * ★ dev 通道 / 回包没有 id 时返回 emailId:null，调用方照常回 ok。
+ */
+async function sendOtpEmail({ tokenId, to, code }) {
+  const sent = await sendEmailOtp({ to, code });
+  const emailId = sent && typeof sent.id === "string" ? sent.id.trim() : "";
+  if (!tokenId || !emailId) return { ...sent, emailId: null };
+  try {
+    await OtpToken.updateOne({ _id: tokenId }, { $set: { emailId } });
+  } catch (err) {
+    console.error("[otp] 发信成功但没记上 emailId（这封的退信将找不到对应 token）：", (err && err.message) || err);
+  }
+  return { ...sent, emailId };
+}
+
+/**
+ * 这条验证码 token 现在该不该提示「邮件可能没收到」。
+ * 只认未使用、未过期的最新 token；查不到 / 过期 / 已用掉都回 false（客户端不用再提示）。
+ * requestId 是 24 位 ObjectId hex；形状不对直接 false，不查库。
+ */
+async function otpDeliveryFailed(requestId) {
+  const id = String(requestId || "").trim();
+  if (!/^[a-f\d]{24}$/i.test(id)) return false;
+  const doc = await OtpToken.findOne({ _id: id, usedAt: null, expiresAt: { $gt: new Date() } })
+    .select("deliveryFailed")
+    .lean();
+  return Boolean(doc && doc.deliveryFailed);
+}
+
 async function verifyOtp({ target, purpose, code }) {
   const maxAttempts = parseInt(process.env.OTP_MAX_ATTEMPTS || "5", 10);
   const now = new Date();
@@ -86,4 +122,4 @@ async function verifyOtp({ target, purpose, code }) {
   return { ok: true };
 }
 
-module.exports = { normEmail, createOtp, verifyOtp };
+module.exports = { normEmail, createOtp, sendOtpEmail, otpDeliveryFailed, verifyOtp };

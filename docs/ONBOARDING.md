@@ -44,6 +44,8 @@ cp .env.example .env
 
 其余（OAuth、邮件、AI、Cloudinary、短信）不填时对应功能不可用，但服务能起来。
 
+`RESEND_WEBHOOK_SECRET`（可选，2026-12-02）：Resend webhook 的**签名密钥**（面板 → Webhooks → 这条 webhook → Signing Secret，`whsec_…`；不是 `RESEND_API_KEY`）。不填 = `POST /api/webhooks/resend` 拒绝一切请求（503），**不会裸跑**；发信本身不受影响。填了之后退信 / 投诉会落 `emailEvents`、打 `[RESEND-EVENT]` 日志，并把 bounced 的验证码 token 标 `deliveryFailed`。生产注册步骤见 `docs/api-contract.md`「Resend 邮件事件回调」。
+
 `FREE_VIDEO_GATE`（可选）：免费档出片限制的应急总开关，缺省开；写 `off` 退回改版前的口径（只有电影级挡免费版）。
 规则本身见 `docs/api-contract.md`「视频档位与模型能力」。
 
