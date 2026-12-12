@@ -9,6 +9,7 @@
 const express = require("express");
 const { requireAuth } = require("../middleware/auth");
 const tokenWallet = require("../services/tokenWallet.service");
+const { planOf } = require("../config/tokens");
 
 const router = express.Router();
 
@@ -21,6 +22,7 @@ router.get("/plan", requireAuth, async (req, res, next) => {
     const plan = Number(wallet?.plan) || 0;
     const addon = Number(wallet?.addon) || 0;
     const balance = Math.max(0, plan + addon);
+    const freePlan = planOf("free");
     res.json({
       ok: true,
       // App 的 toPlan(): active=false + tier="free" ⇒ 免费档；quota/usedTokens 用来显示进度
@@ -45,8 +47,15 @@ router.get("/plan", requireAuth, async (req, res, next) => {
       channels: [],
       payable: false,
       mock: false,
-      // 额外给出明细，App 想显示得更细可以用；老 App 忽略这些字段也不会坏
+      // 额外给出明细，App 用来画进度条；老 App 忽略这些字段也不会坏
       balance: { plan, addon, total: balance },
+      daily: {
+        // 免费档的机制：每过一个 UTC 日往 plan 里补 topUpTokens，补到 capTokens 为止（默认 2000 / 14000）
+        topUpTokens: freePlan.dailyTokens,
+        capTokens: freePlan.dailyCapTokens,
+        welcomeTokens: freePlan.welcomeTokens,
+        inPlan: plan,
+      },
     });
   } catch (error) {
     next(error);
