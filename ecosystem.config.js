@@ -49,6 +49,9 @@ module.exports = {
         // 同时服务两个 App：启梦 App（ideahub://oauth）与鲸鲸启动 App（whalemobile://oauth）。
         // 不填 whalemobile，鲸鲸启动 App 的 Google/GitHub 登录会回跳到网页版（见 docs/oauth-app-deeplink.md）。
         APP_OAUTH_SCHEMES: "whalemobile",
+        // 登录一次就该一直有效：默认 7 天太短，用户每两周要重新登一次。
+        // tokenVersion 仍在 User 上——真要全员踢下线，把它 +1 即可立刻作废所有旧 token。
+        JWT_EXPIRES_IN: "3650d",
       },
 
       // 日志：pm2 默认会把 cluster 各实例的日志合并，加上实例号便于排查
