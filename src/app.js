@@ -275,6 +275,8 @@ app.use("/api/messages", messagesRoutes);
 app.use("/api/blocks", require("./routes/blocks.routes"));
 // 首页看板娘数字人：GET /config 游客可探测、POST /chat 需登录且按用户限流（SSE）
 app.use("/api/companion", require("./routes/companion.routes"));
+// 鲸鲸启动 App 的套餐：只有免费档，没有付费升级（GET /plan，见 routes/whale.routes.js）
+app.use("/api/whale", require("./routes/whale.routes"));
 // App「AI 客服」：GET /config 游客可探测、POST /chat 流式问答、/tickets 转人工工单（用户侧）
 app.use("/api/support", require("./routes/support.routes").publicRouter);
 // 数字人对话的会话与记忆（陪聊 + 客服共用）：翻历史、手动整理、删会话、「记得的事」；全部需登录、只碰自己的
