@@ -1,5 +1,7 @@
 # 注册第二层 OTP 生产开通记录（2026-12-02）
 
+> **后续状态（2026-12-18）**：生产 `REGISTER_REQUIRE_OTP=on`，能力位为 true；App 2.90 / versionCode 102 已发布并消费该能力位。Resend webhook #170 已合并部署，但生产 `RESEND_WEBHOOK_SECRET` 尚未配置，退信回连与 App 提示暂不可用。本文件后续章节保留开通当日快照。
+
 > 授权：主人批准在生产把 `REGISTER_REQUIRE_OTP` 打开为 `on`，并从服务端日志确认邮件通道能不能发信。
 > 纪律：只动这一个 env 键；不打印任何密钥 / 密码 / SMTP 凭据；不改代码、不合并 PR、不重启应用以外的服务。
 > 本文只记**键名**与**结论**，全文不含任何 env 值（唯一例外是本次要改的开关值 `on` 本身，它不是密钥）。
@@ -106,10 +108,10 @@ pm2 reload ecosystem.config.js --update-env
 
 - 服务端闸门：`REGISTER_REQUIRE_OTP=on` 时 `controllers/auth.controller.js` 的 `register()` 缺 `code` → **403 `OTP_REQUIRED`**，
   但 `POST /api/auth/email/register/verify`（两步式）**不受影响**。
-- **App（`app` 仓 main，versionCode 98 / 2.86）**：注册只走 `emailRegisterStart` → `emailRegisterVerify` 两步式
+- **当时的 App（`app` 仓 main，versionCode 98 / 2.86）**：注册只走 `emailRegisterStart` → `emailRegisterVerify` 两步式
   （`src/api/auth.ts`），全仓**没有** `/api/auth/register` 调用；密码直连注册 2026-10-15 已删（零调用方）。
 - **官网（`client` / `client-companion`）**：同样只用 `/api/auth/email/register/start` 两步式，无 `/api/auth/register`。
-- App 侧读 `registerRequiresOtp` 的那一版还在**未合并**的分支 `feat/app-otp-register`（worktree `app-otp`）；
+- 当时 App 侧读 `registerRequiresOtp` 的那一版还在**未合并**的分支 `feat/app-otp-register`（worktree `app-otp`）；
   已发版 App 不读这一位 —— 但它本来就走两步式，**不依赖这一位也能注册**。
 
 ⇒ 开闸**不会打断现有客户端注册**；它关掉的是「绕开验证码直接打一步式注册接口」这条旁路。
@@ -124,6 +126,5 @@ pm2 reload ecosystem.config.js --update-env
 - **"通道确认可用"还差的三步**（都不在本次授权范围内）：
   1. 用**真实能收信的邮箱**发一次，确认收件箱里真有那封验证码邮件（本次只证明服务商受理）；
   2. 到 Resend 控制台看该邮件事件是不是 `delivered`（顺带看 `e2e.invalid` 这封是否被判 `bounced`）；
-  3. **bounce / 投诉回调没有接**：全仓搜不到 Resend webhook 处理，退信目前对服务端不可见 ——
-     「通道可用」若要求可持续运营，这一环要么接 webhook、要么定期看服务商面板。
+  3. **当时 bounce / 投诉回调没有接（现已接代码）**：PR #170 后来加入并部署了 Resend webhook；截至 2026-12-18 因生产 signing secret 尚未配置，退信对服务端仍不可见。
 - 另外记一笔：本次只发了一封探测信（`e2e.invalid`），未对任何真实用户邮箱发信。

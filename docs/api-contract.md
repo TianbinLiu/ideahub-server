@@ -4398,6 +4398,8 @@ App 的计分链（`src/studio/game/scoring.ts`）：`段分 = 100 + 20×人物�
 
 ### 回合间事件：第 2/4/6 回合结算后的三选一（服务端出题，2026-11-23）
 
+> **与 App 单机口径的差异（2026-12-18，产品待决）**：App 单机为 8 回合、第 1/2 回合走事件；联机经典仍在第 2/4/6 回合结算后触发事件，且没有 8 回合硬上限。主人确认现阶段保留联机行为；是否对齐需另行拍板。此处记录的是联机契约。
+
 设计正本：app 仓 `docs/workshop-game-design.md` §2.3b / §5-7、`src/studio/game/rules.ts` 的
 `GAME_EVENTS` / `EVENT_AFTER_ROUNDS` / `drawEventAfterRound`。服务端实现：`src/config/gameEvent.js`
 （事件表 + 确定性抽选 + 开关）、`src/services/gameRound.service.js`（`getRoundEvent` / `chooseRoundEvent`）。
