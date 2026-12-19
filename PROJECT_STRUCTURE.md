@@ -1,7 +1,7 @@
 # IdeaHub 项目架构文档
 
-> 最后更新: 2026-04-21  
-> 版本: 4.56
+> 最后核对: 2026-12-18
+> 核对基线: `main` / `eb958a0d1a8d8add5b2cbaa6c39bc355947e6526`
 
 > 部署笔记（ECS / Cloudflare / CI）请参见：`server/DEPLOYMENT_NOTES.md` — 包含 ECS IP、证书路径、部署脚本与 GitHub Actions secrets 名称索引（不包含明文 secret）。
 > 
